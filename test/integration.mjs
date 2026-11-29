@@ -654,6 +654,36 @@ async function main() {
     assert.ok(st.json.monitors.some((m) => m.url), '恢复后应返回 url');
   });
 
+  console.log('\nTelegram 设置');
+
+  await t('未配置时测试接口返回 400', async () => {
+    const r = await call('/api/settings/test-telegram', { method: 'POST' });
+    assert.equal(r.status, 400, r.text);
+  });
+
+  await t('保存后只回掩码，不泄露明文 token', async () => {
+    const r = await call('/api/settings', {
+      method: 'POST',
+      body: { tgChatId: '123456789', tgBotToken: '111222:AAAbbbCCCdddEEE' },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.telegram.chatId, '123456789');
+    assert.equal(r.json.telegram.tokenSet, true);
+    assert.ok(!r.text.includes('AAAbbbCCCdddEEE'), '响应里不能出现明文 token');
+
+    const s = await call('/api/settings');
+    assert.equal(s.json.telegram.configured, true);
+    assert.ok(s.json.telegram.tokenHint.includes('…'));
+  });
+
+  await t('清除 token / chat id 后回到未配置', async () => {
+    let r = await call('/api/settings', { method: 'POST', body: { clearToken: true } });
+    assert.equal(r.json.telegram.tokenSet, false);
+
+    r = await call('/api/settings', { method: 'POST', body: { tgChatId: '' } });
+    assert.equal(r.json.telegram.configured, false);
+  });
+
   console.log('\n双向同步');
 
   let syncId;

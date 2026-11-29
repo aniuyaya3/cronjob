@@ -20,6 +20,7 @@ const ICON = {
   clock: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
   check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`,
   alert: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 9v5M12 17.5v.5"/></svg>`,
+  shield: `<svg width="17" height="17" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><g fill-rule="evenodd"><path fill="#669df6" d="M12 2L3.79 5.42v5.63c0 5.06 3.5 9.8 8.21 11c4.71-1.15 8.21-5.89 8.21-10.95V5.42Zm0 3.79a2.63 2.63 0 1 1-1.86.77A2.63 2.63 0 0 1 12 5.79m4.11 11.15A8.64 8.64 0 0 1 12 19.87a8.64 8.64 0 0 1-4.11-2.93v-2.25c0-1.67 2.74-2.52 4.11-2.52s4.11.85 4.11 2.52z"/><path fill="#4285f4" d="M12 2v3.79a2.63 2.63 0 1 1 0 5.26v1.12c1.37 0 4.11.85 4.11 2.52v2.25A8.64 8.64 0 0 1 12 19.87V22c4.71-1.15 8.21-5.89 8.21-10.95V5.42Z"/></g></svg>`,
   radar: `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6-6"/></svg>`,
 };
 
@@ -164,6 +165,7 @@ function topbar({ admin = false } = {}) {
     <div class="spacer"></div>
     ${admin ? '<a class="btn ghost sm" href="/" data-link>状态页</a>' : ''}
     ${admin ? '<button class="btn ghost sm" data-action="logout">退出</button>' : ''}
+    ${admin ? '' : `<a class="btn ghost icon sm" href="/admin" data-link title="管理后台" aria-label="管理后台">${ICON.shield}</a>`}
     <button class="btn ghost icon sm" data-action="theme" title="切换明暗主题" aria-label="切换明暗主题">${ICON.sun}${ICON.moon}</button>
   </div></header>`;
 }
@@ -639,7 +641,13 @@ function monitorForm(m) {
 /* ---------------- 设置 ---------------- */
 
 async function openSettings() {
-  const s = await api('/api/settings').catch(() => ({ showUrl: true, cronApi: false }));
+  const s = await api('/api/settings').catch(() => ({
+    showUrl: true,
+    cronApi: false,
+    telegram: { chatId: '', configured: false, pushEnabled: true, tokenSet: false, tokenHint: '', tokenFromEnv: false },
+  }));
+  const tg = s.telegram || {};
+
   const ov = openModal(`
     <div class="modal-head"><h3>设置</h3></div>
     <div class="modal-body">
@@ -647,7 +655,34 @@ async function openSettings() {
         <div class="txt"><b>在状态页显示目标域名</b><span>关闭后公开页面只显示名称和状态，不暴露监控地址</span></div>
         <label class="toggle"><input type="checkbox" id="showUrl" ${s.showUrl ? 'checked' : ''} /><span class="track"></span></label>
       </div>
-      <div style="border-top:1px solid var(--border);margin:6px 0 12px"></div>
+
+      <div class="section-title">Telegram 通知</div>
+
+      <div class="field">
+        <label for="tgToken">Bot Token</label>
+        <input id="tgToken" type="password" autocomplete="off" spellcheck="false"
+          placeholder="${tg.tokenSet ? '已配置，留空表示不修改' : '123456789:AA…（找 @BotFather 要）'}" />
+        <div class="hint" id="tgTokenHint">${tg.tokenSet ? `当前：${esc(tg.tokenHint)}${tg.tokenFromEnv ? '（来自环境变量）' : ''}` : '还没有配置'}</div>
+      </div>
+
+      <div class="field" style="margin-top:12px">
+        <label for="tgChat">Chat ID</label>
+        <input id="tgChat" value="${esc(tg.chatId || '')}" placeholder="例如 123456789" />
+        <div class="hint">先给机器人发一条消息，再用 @userinfobot 查自己的 ID；群聊 ID 是负数</div>
+      </div>
+
+      <div class="switch" style="margin-top:6px">
+        <div class="txt"><b>启用推送</b><span>关闭后不再发告警，配置保留</span></div>
+        <label class="toggle"><input type="checkbox" id="tgPush" ${tg.pushEnabled !== false ? 'checked' : ''} /><span class="track"></span></label>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:2px">
+        <button class="btn" data-act="tgSave">保存 Telegram 设置</button>
+        <button class="btn ghost" data-act="tgTest">发送测试消息</button>
+        ${tg.tokenSet && !tg.tokenFromEnv ? '<button class="btn danger sm" data-act="tgClear">清除 Token</button>' : ''}
+      </div>
+
+      <div class="section-title">运行信息</div>
       <div class="kv" style="display:grid;gap:8px">
         <div>cron-job.org 接口：<b>${s.cronApi ? '已配置' : '未配置 API key'}</b></div>
         <div>CF 定时：Worker 每分钟 tick，按各监控的 cron 命中执行</div>
@@ -657,8 +692,10 @@ async function openSettings() {
     </div>
     <div class="modal-foot"><button class="btn primary" data-act="ok">完成</button></div>`);
 
-  const box = ov.querySelector('#showUrl');
-  box.addEventListener('change', async () => {
+  const $ = (id) => ov.querySelector(`#${id}`);
+
+  $('showUrl').addEventListener('change', async () => {
+    const box = $('showUrl');
     try {
       await api('/api/settings', { method: 'POST', body: { showUrl: box.checked } });
       adminData.settings.showUrl = box.checked;
@@ -668,8 +705,69 @@ async function openSettings() {
       toast(e.message, 'bad');
     }
   });
-  ov.addEventListener('click', (e) => {
-    if (e.target.closest('[data-act=ok]')) closeModal();
+
+  ov.addEventListener('click', async (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (!act) return;
+
+    if (act === 'ok') return closeModal();
+
+    if (act === 'tgSave') {
+      const btn = e.target.closest('[data-act=tgSave]');
+      btn.disabled = true;
+      btn.textContent = '保存中…';
+      try {
+        const res = await api('/api/settings', {
+          method: 'POST',
+          body: {
+            tgChatId: $('tgChat').value.trim(),
+            tgBotToken: $('tgToken').value.trim(),
+            tgPushEnabled: $('tgPush').checked,
+          },
+        });
+        $('tgToken').value = '';
+        const t = res.telegram || {};
+        $('tgTokenHint').textContent = t.tokenSet
+          ? `当前：${t.tokenHint}${t.tokenFromEnv ? '（来自环境变量）' : ''}`
+          : '还没有配置';
+        $('tgToken').placeholder = t.tokenSet ? '已配置，留空表示不修改' : '123456789:AA…（找 @BotFather 要）';
+        toast('Telegram 设置已保存');
+      } catch (err) {
+        toast(err.message, 'bad');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '保存 Telegram 设置';
+      }
+      return;
+    }
+
+    if (act === 'tgTest') {
+      const btn = e.target.closest('[data-act=tgTest]');
+      btn.disabled = true;
+      btn.textContent = '发送中…';
+      try {
+        await api('/api/settings/test-telegram', { method: 'POST' });
+        toast('测试消息已发送，去 Telegram 看看');
+      } catch (err) {
+        toast(err.message, 'bad');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '发送测试消息';
+      }
+      return;
+    }
+
+    if (act === 'tgClear') {
+      const ok = await confirmBox('清除 Token', '清除后 Telegram 推送会停止，直到重新填写。', '清除');
+      if (!ok) return;
+      try {
+        await api('/api/settings', { method: 'POST', body: { clearToken: true } });
+        toast('已清除');
+      } catch (err) {
+        toast(err.message, 'bad');
+      }
+      return openSettings();
+    }
   });
 }
 

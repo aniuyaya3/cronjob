@@ -206,9 +206,10 @@ async function telegramConfig(env) {
   return { chatId, botToken, pushEnabled, configured: Boolean(chatId && botToken) };
 }
 
-async function sendTelegram(env, text) {
+async function sendTelegram(env, text, { force = false } = {}) {
   const { chatId, botToken, pushEnabled, configured } = await telegramConfig(env);
-  if (!configured || !pushEnabled) return { sent: false, reason: 'disabled' };
+  if (!configured) return { sent: false, reason: '未配置 Bot Token 或 Chat ID' };
+  if (!pushEnabled && !force) return { sent: false, reason: 'disabled' };
   try {
     const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
       method: 'POST',
@@ -853,19 +854,62 @@ app.delete('/api/cron/jobs/:jobId', requireAuth, async (c) => {
  * 站点设置
  * ------------------------------------------------------------------ */
 
-app.get('/api/settings', requireAuth, async (c) => {
-  return c.json({
-    showUrl: (await cfgGet(c.env, 'status_show_url', '1')) === '1',
-    cronApi: hasCronApi(c.env),
-  });
-});
+async function settingsPayload(env) {
+  const tg = await telegramConfig(env);
+  const tokenFromDb = Boolean(await cfgGet(env, 'tg_bot_token', ''));
+  const token = tg.botToken || '';
+  return {
+    showUrl: (await cfgGet(env, 'status_show_url', '1')) === '1',
+    cronApi: hasCronApi(env),
+    telegram: {
+      chatId: tg.chatId,
+      configured: tg.configured,
+      pushEnabled: tg.pushEnabled,
+      tokenSet: Boolean(token),
+      // 只回掩码，明文 token 不出服务端
+      tokenHint: token ? `${token.slice(0, 4)}…${token.slice(-4)}` : '',
+      tokenFromEnv: !tokenFromDb && Boolean(env.TG_BOT_TOKEN),
+    },
+  };
+}
+
+app.get('/api/settings', requireAuth, async (c) => c.json(await settingsPayload(c.env)));
 
 app.post('/api/settings', requireAuth, async (c) => {
   const body = await c.req.json().catch(() => ({}));
+
   if (typeof body?.showUrl === 'boolean') {
     await cfgSet(c.env, 'status_show_url', body.showUrl ? '1' : '0');
   }
-  return c.json({ success: true, showUrl: (await cfgGet(c.env, 'status_show_url', '1')) === '1' });
+  if (typeof body?.tgChatId === 'string') {
+    const v = body.tgChatId.trim();
+    if (v) await cfgSet(c.env, 'tg_chat_id', v);
+    else await c.env.DB.prepare('DELETE FROM config WHERE key = ?').bind('tg_chat_id').run();
+  }
+  if (typeof body?.tgBotToken === 'string' && body.tgBotToken.trim()) {
+    await cfgSet(c.env, 'tg_bot_token', body.tgBotToken.trim());
+  }
+  if (body?.clearToken === true) {
+    await c.env.DB.prepare('DELETE FROM config WHERE key = ?').bind('tg_bot_token').run();
+  }
+  if (typeof body?.tgPushEnabled === 'boolean') {
+    await cfgSet(c.env, 'tg_push_enabled', body.tgPushEnabled ? 'true' : 'false');
+  }
+
+  return c.json({ success: true, ...(await settingsPayload(c.env)) });
+});
+
+app.post('/api/settings/test-telegram', requireAuth, async (c) => {
+  const tg = await telegramConfig(c.env);
+  if (!tg.configured) return c.json({ error: '还没填 Bot Token 或 Chat ID' }, 400);
+
+  const r = await sendTelegram(
+    c.env,
+    '🔔 <b>站点监控</b> 测试消息\n\n收到这条说明 Telegram 通知已经配好了。',
+    { force: true },
+  );
+  if (!r.sent) return c.json({ error: `发送失败：${r.reason}` }, 502);
+  return c.json({ success: true });
 });
 
 /** 记录一次检查 + 状态变化告警（cron-job.org / CF / 手动 共用） */

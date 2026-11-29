@@ -75,6 +75,8 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 - 深色 / 浅色主题，跟随系统或手动切换（存 localStorage）
 - 期望状态码（`2xx` / `200` / `200-299` / `2xx,3xx`）、内容关键字校验、超时设置
 - 故障推送 Telegram（10 分钟冷却），恢复时立刻再推一条
+- **Telegram 配置在设置页填**：Bot Token + Chat ID 存 D1，接口只回掩码；有「发送测试消息」按钮，配好当场验证
+- 状态页右上角有 admin 入口（盾牌图标），点了未登录会跳 `/login`
 - 检查记录保留 90 天，每天由 Cron Trigger 自动清理
 
 ---
@@ -119,7 +121,7 @@ npx wrangler secret put SESSION_SECRET      # openssl rand -hex 32
 npx wrangler secret put CRONJOB_API_KEY     # 第 1 步复制的 key
 ```
 
-可选：`TG_CHAT_ID`、`TG_BOT_TOKEN`（Telegram 告警）。
+Telegram 告警可以不设 secret —— 登录后在 **设置 → Telegram 通知** 里填 Bot Token 和 Chat ID 即可（存 D1 的 `config` 表）。想用环境变量也行：`TG_CHAT_ID`、`TG_BOT_TOKEN`，DB 里的值优先。
 
 ### 5. 部署
 
@@ -142,7 +144,7 @@ npx wrangler tail                # 看实时日志
 
 ## 页面
 
-- `/` 状态页：所有监控项的心跳条，鼠标悬停看当天成功率。**没有登录按钮**，管理入口是独立路径
+- `/` 状态页：所有监控项的心跳条，鼠标悬停看当天成功率。**没有登录按钮**，右上角只有一个盾牌图标通往 `/admin`（未登录会跳 `/login`）
 - `/login` 登录页：登录后跳 `/admin`
 - `/admin` 控制台：需要登录，未登录会跳 `/login`；右上角可切回状态页或退出
 - 右上角太阳/月亮图标切换明暗主题
@@ -169,7 +171,8 @@ npx wrangler tail                # 看实时日志
 | `GET` | `/api/migrate/legacy` | 查看 1.x 旧数据待迁移数量 |
 | `POST` | `/api/migrate/legacy` | 把旧 `urls` 表导入成监控项（幂等） |
 | `GET` | `/api/settings` | 读取站点设置（需登录） |
-| `POST` | `/api/settings` | 保存设置，目前是 `showUrl`（状态页是否显示域名） |
+| `POST` | `/api/settings` | 保存设置：`showUrl` / `tgChatId` / `tgBotToken` / `tgPushEnabled` / `clearToken` |
+| `POST` | `/api/settings/test-telegram` | 发一条测试消息，验证 Bot Token 和 Chat ID |
 | `POST` | `/api/cron/sync` | 双向核对：标记远端已删除的任务、列出孤儿和外部任务 |
 | `POST` | `/api/cron/import` | 把远端外部任务导入成本站监控（会改成经 `/api/hit`） |
 | `DELETE` | `/api/cron/jobs/:jobId` | 删除远端孤儿任务 |
@@ -264,4 +267,5 @@ cron-job.org 还没到点，或者 `CRONJOB_API_KEY` 没设（新建时会提示
 - 会话是 HMAC 签名的无状态 cookie（7 天），没有服务端 session 表
 - `/api/hit` 用 HMAC 派生的一次性 key，未签名请求一律 403
 - 目标站 URL 不出现在 cron-job.org 的任务里
+- Telegram Bot Token 存在 D1 的 `config` 表，`GET /api/settings` 只返回 `1234…abcd` 这样的掩码，明文不出服务端
 - 建议部署后把 `wrangler.toml` 从 git 里移除（`git rm --cached wrangler.toml`），它含你的 `database_id`
