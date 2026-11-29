@@ -45,9 +45,13 @@ CF Cron Trigger（每分钟）───────┘                    │ �
 npm install
 npx wrangler login
 npx wrangler d1 create auto-access        # 记下返回的 database_id
-# 把 database_id 填进 wrangler.toml
+# 把 database_id 填进 wrangler.toml（必须是 UUID，占位符会导致 deploy 报 pattern 错误）
 npx wrangler d1 execute auto-access --remote --file=schema.sql
 ```
+
+> **建表这步是可选的**：Worker 第一次收到请求时会自己 `CREATE TABLE IF NOT EXISTS`（每个 isolate 一次）。
+> 手动执行 `schema.sql` 只是省掉首请求的几十毫秒，忘了跑也不会 500。
+> 如果你看到 `D1_ERROR: no such table: config`，说明部署的是加自动建表之前的版本 —— 重新 `wrangler deploy` 或手动跑一遍 `schema.sql` 即可。
 
 ### 2. 设 secrets
 

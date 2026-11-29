@@ -210,6 +210,60 @@ async function sendTelegram(env, text) {
 }
 
 /* ------------------------------------------------------------------ *
+ * 自动建表（幂等）
+ *
+ * 忘了跑 `wrangler d1 execute --remote --file=schema.sql` 时，
+ * Worker 第一次被请求就自己把表建好，避免 no such table 直接 500。
+ * 每个 isolate 只执行一次。
+ * ------------------------------------------------------------------ */
+
+let schemaReady = null;
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS urls (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    url        TEXT    NOT NULL,
+    name       TEXT    NOT NULL,
+    type       TEXT    NOT NULL DEFAULT '24h_2m',
+    active     INTEGER NOT NULL DEFAULT 1,
+    last_run   INTEGER NOT NULL DEFAULT 0,
+    next_run   INTEGER NOT NULL DEFAULT 0,
+    last_alert INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_urls_active ON urls(active, type)`,
+  `CREATE INDEX IF NOT EXISTS idx_urls_next ON urls(active, next_run)`,
+  `CREATE TABLE IF NOT EXISTS logs (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    url       TEXT    NOT NULL,
+    status    TEXT,
+    type      TEXT,
+    ts        INTEGER NOT NULL,
+    timestamp TEXT    NOT NULL,
+    error     TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC)`,
+  `CREATE TABLE IF NOT EXISTS config (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+];
+
+async function ensureSchema(env) {
+  if (!env.DB) return;
+  if (!schemaReady) {
+    schemaReady = env.DB.batch(SCHEMA_STATEMENTS.map((sql) => env.DB.prepare(sql)))
+      .then(() => true)
+      .catch((e) => {
+        schemaReady = null; // 失败不缓存，下次请求重试
+        console.error('ensureSchema failed', e?.message);
+        throw e;
+      });
+  }
+  return schemaReady;
+}
+
+/* ------------------------------------------------------------------ *
  * 抓取
  * ------------------------------------------------------------------ */
 
@@ -760,9 +814,13 @@ app.notFound((c) => c.json({ error: 'Not Found' }, 404));
  * ------------------------------------------------------------------ */
 
 export default {
-  fetch: app.fetch,
+  async fetch(request, env, ctx) {
+    await ensureSchema(env).catch(() => {});
+    return app.fetch(request, env, ctx);
+  },
 
   async scheduled(controller, env, ctx) {
+    await ensureSchema(env).catch(() => {});
     const now = Date.now();
     ctx.waitUntil(
       (async () => {
