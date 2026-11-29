@@ -87,6 +87,11 @@ export function createClient(env) {
  */
 export function buildJobPayload(monitor, origin) {
   const url = `${origin}/api/hit?id=${monitor.id}&k=${monitor.hitKey}`;
+  const retries = Math.max(0, Math.min(5, Number(monitor.retryCount) || 0));
+  const interval = Math.max(1, Math.min(30, Number(monitor.retryInterval) || 3));
+  const perTry = monitor.timeout || 15;
+  // 最坏情况：每次尝试都跑满超时，中间还要等重试间隔；再留 5 秒余量
+  const worstCase = perTry * (retries + 1) + interval * retries + 5;
   return {
     url,
     // 标题不带目标站地址：cron-job.org 只该知道回调地址，不该知道我们在监控谁
@@ -94,7 +99,7 @@ export function buildJobPayload(monitor, origin) {
     enabled: Boolean(monitor.enabled),
     saveResponses: false,
     // 比目标站超时多留 5 秒，避免 Worker 还没返回 cron-job.org 就先超时
-    requestTimeout: Math.min(60, Math.max(10, (monitor.timeout || 15) + 5)),
+    requestTimeout: Math.min(60, Math.max(10, worstCase)),
     redirectSuccess: true,
     requestMethod: 0,
     schedule: monitor.schedule,

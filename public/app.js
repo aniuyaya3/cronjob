@@ -42,11 +42,6 @@ function fmtAgo(ts) {
   return `${Math.floor(diff / 86400)} 天前`;
 }
 
-function dayLabel(day) {
-  const d = new Date(day * 86400000 - 8 * 3600000);
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
-}
-
 function fmtClock(ts) {
   if (!ts) return '—';
   const d = new Date(ts);
@@ -236,6 +231,23 @@ async function paintStatus(silent = false) {
   if (!silent) window.scrollTo({ top: 0 });
 }
 
+/** 心跳条：每次检查一个灯（最近的在后），不足 40 个补空槽 */
+function beatBar(points) {
+  const list = points || [];
+  const size = 40;
+  const empties = Array.from({ length: Math.max(0, size - list.length) }, () =>
+    '<span class="nodata" title="暂无检查"></span>',
+  ).join('');
+  const filled = list
+    .map((p) => {
+      const cls = p.ok ? 'ok' : 'bad';
+      const title = `${fmtClock(p.ts)} · ${p.ok ? '正常' : '异常'} · ${p.duration ?? '—'}ms${p.error ? ` · ${p.error}` : ''}`;
+      return `<span class="${cls}" title="${esc(title)}"></span>`;
+    })
+    .join('');
+  return empties + filled;
+}
+
 function monitorCard(m) {
   const last = m.last;
   const state = !m.enabled
@@ -246,14 +258,7 @@ function monitorCard(m) {
         ? ['ok', '正常']
         : ['bad', '异常'];
 
-  const beat = (m.heartbeat || [])
-    .map((b) => {
-      if (!b.total) return `<span title="${dayLabel(b.day)} · 无数据"></span>`;
-      const pct = (b.ok / b.total) * 100;
-      const cls = pct >= 99 ? 'ok' : pct >= 90 ? 'partial' : 'bad';
-      return `<span class="${cls}" title="${dayLabel(b.day)} · ${pct.toFixed(1)}% · ${b.avgMs ?? '—'}ms · ${b.total} 次"></span>`;
-    })
-    .join('');
+  const beat = beatBar(m.heartbeat);
 
   const up = m.uptime || {};
 
@@ -423,13 +428,14 @@ function adminRow(m) {
     m.trigger === 'external'
       ? '<div class="row-sub" style="color:var(--muted)">由 cron-job.org 直接检查目标站，本站不记录结果</div>'
       : '';
+  const retryNote = m.retryCount ? ` · 失败重试 ${m.retryCount} 次 / ${m.retryInterval}s` : '';
   const toDirect = m.imported && m.trigger !== 'external' ? `<button class="btn sm" data-action="direct" data-id="${m.id}">改回直连</button>` : '';
 
   return `<div class="row">
     <div class="row-main">
       <div class="row-title">${esc(m.name)} ${badge} ${missing}</div>
       <div class="row-sub">${esc(m.url)}</div>
-      <div class="row-sub" style="font-family:var(--font)">${esc(m.cronText || cronText(m.cron))} · 超时 ${m.timeout}s · 期望 ${esc(m.expectStatus)}</div>
+      <div class="row-sub" style="font-family:var(--font)">${esc(m.cronText || cronText(m.cron))} · 超时 ${m.timeout}s · 期望 ${esc(m.expectStatus)}${retryNote}</div>
       ${directNote}
     </div>
     <div style="text-align:right;min-width:96px">
@@ -511,6 +517,8 @@ function monitorForm(m) {
     timeout: 15,
     expectStatus: '2xx',
     keyword: '',
+    retryCount: 0,
+    retryInterval: 3,
     alert: true,
     enabled: true,
   };
@@ -575,6 +583,19 @@ function monitorForm(m) {
 
         <div class="grid2">
           <div class="field">
+            <label>失败重试次数</label>
+            <input name="retryCount" type="number" min="0" max="5" value="${v.retryCount ?? 0}" />
+            <div class="hint">0 表示不重试，最多 5 次</div>
+          </div>
+          <div class="field">
+            <label>重试间隔（秒）</label>
+            <input name="retryInterval" type="number" min="1" max="30" value="${v.retryInterval ?? 3}" />
+            <div class="hint">两次尝试之间等待多久</div>
+          </div>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
             <label>期望状态码</label>
             <input name="expectStatus" value="${esc(v.expectStatus)}" placeholder="2xx / 200 / 200-299" />
           </div>
@@ -633,6 +654,8 @@ function monitorForm(m) {
       timeout: Number(form.querySelector('[name=timeout]').value),
       expectStatus: form.querySelector('[name=expectStatus]').value.trim(),
       keyword: form.querySelector('[name=keyword]').value.trim(),
+      retryCount: Number(form.querySelector('[name=retryCount]').value) || 0,
+      retryInterval: Number(form.querySelector('[name=retryInterval]').value) || 3,
       alert: form.querySelector('[name=alert]').checked,
       enabled: form.querySelector('[name=enabled]').checked,
     };

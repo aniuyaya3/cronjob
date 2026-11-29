@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS monitors (
   timeout       INTEGER NOT NULL DEFAULT 15,
   expect_status TEXT    NOT NULL DEFAULT '2xx',
   keyword       TEXT,
+  retry_count   INTEGER NOT NULL DEFAULT 0,
+  retry_interval INTEGER NOT NULL DEFAULT 3,
   enabled       INTEGER NOT NULL DEFAULT 1,
   alert         INTEGER NOT NULL DEFAULT 1,
   trigger_mode  TEXT    NOT NULL DEFAULT 'cronjob',

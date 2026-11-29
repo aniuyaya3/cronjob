@@ -11,7 +11,7 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import { buildSchedule, stringifyCron, describeCron, cronMatches, CronError } from './schedule.js';
 import { createClient, buildJobPayload, buildDirectPayload, hasCronApi, CronApiError } from './cronapi.js';
-import { runCheck, recordCheck } from './check.js';
+import { runCheckWithRetry, recordCheck } from './check.js';
 import { loadStats, cleanupChecks } from './stats.js';
 import { readLegacyUrls } from './legacy.js';
 
@@ -140,6 +140,8 @@ const SCHEMA = [
     timeout       INTEGER NOT NULL DEFAULT 15,
     expect_status TEXT    NOT NULL DEFAULT '2xx',
     keyword       TEXT,
+    retry_count   INTEGER NOT NULL DEFAULT 0,
+    retry_interval INTEGER NOT NULL DEFAULT 3,
     enabled       INTEGER NOT NULL DEFAULT 1,
     alert         INTEGER NOT NULL DEFAULT 1,
     trigger_mode  TEXT    NOT NULL DEFAULT 'cronjob',
@@ -189,6 +191,8 @@ async function ensureSchema(env) {
       await ensureColumn(env, 'monitors', 'trigger_mode', "trigger_mode TEXT NOT NULL DEFAULT 'cronjob'");
       await ensureColumn(env, 'monitors', 'job_missing', 'job_missing INTEGER NOT NULL DEFAULT 0');
       await ensureColumn(env, 'monitors', 'imported', 'imported INTEGER NOT NULL DEFAULT 0');
+      await ensureColumn(env, 'monitors', 'retry_count', 'retry_count INTEGER NOT NULL DEFAULT 0');
+      await ensureColumn(env, 'monitors', 'retry_interval', 'retry_interval INTEGER NOT NULL DEFAULT 3');
       return true;
     })().catch((e) => {
       schemaReady = null;
@@ -310,6 +314,8 @@ function rowToMonitor(row, hitKey) {
     timeout: row.timeout,
     expectStatus: row.expect_status,
     keyword: row.keyword || '',
+    retryCount: row.retry_count ?? 0,
+    retryInterval: row.retry_interval ?? 3,
     enabled: Boolean(row.enabled),
     alert: Boolean(row.alert),
     trigger: row.trigger_mode === 'cf' ? 'cf' : row.trigger_mode === 'external' ? 'external' : 'cronjob',
@@ -326,6 +332,20 @@ function rowToMonitor(row, hitKey) {
           error: row.last_error,
         }
       : null,
+  };
+}
+
+/** 从 D1 row 构造 runCheckWithRetry 需要的输入 */
+function checkInputFromRow(row) {
+  return {
+    id: row.id,
+    url: row.url,
+    method: row.method,
+    timeout: row.timeout,
+    expect_status: row.expect_status,
+    keyword: row.keyword,
+    retry_count: row.retry_count ?? 0,
+    retry_interval: row.retry_interval ?? 3,
   };
 }
 
@@ -391,6 +411,8 @@ function validateInput(body) {
     timeout: Math.min(60, Math.max(5, Number(body?.timeout) || 15)),
     expectStatus: String(body?.expectStatus || '2xx').trim() || '2xx',
     keyword: String(body?.keyword || '').trim() || null,
+    retryCount: Math.max(0, Math.min(5, Math.floor(Number(body?.retryCount) || 0))),
+    retryInterval: Math.max(1, Math.min(30, Math.floor(Number(body?.retryInterval) || 3))),
     enabled: body?.enabled === false ? 0 : 1,
     alert: body?.alert === false ? 0 : 1,
     trigger,
@@ -402,8 +424,9 @@ async function insertMonitorRow(env, v) {
   const now = Date.now();
   const ins = await env.DB.prepare(
     `INSERT INTO monitors (name, url, method, cron, timezone, schedule_json, timeout, expect_status, keyword,
+                           retry_count, retry_interval,
                            enabled, alert, trigger_mode, job_id, last_ts, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 0, ?13)`,
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 0, ?15)`,
   )
     .bind(
       v.name,
@@ -415,6 +438,8 @@ async function insertMonitorRow(env, v) {
       v.timeout,
       v.expectStatus,
       v.keyword,
+      v.retryCount || 0,
+      v.retryInterval || 3,
       v.enabled,
       v.alert,
       v.trigger || TRIGGER_CRONJOB,
@@ -445,6 +470,8 @@ app.post('/api/monitors', requireAuth, async (c) => {
     url: v.url,
     enabled: v.enabled,
     timeout: v.timeout,
+    retryCount: v.retryCount,
+    retryInterval: v.retryInterval,
     schedule: JSON.parse(v.scheduleJson),
   };
 
@@ -474,8 +501,9 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
   await c.env.DB.prepare(
     `UPDATE monitors
         SET name = ?1, url = ?2, cron = ?3, timezone = ?4, schedule_json = ?5,
-            timeout = ?6, expect_status = ?7, keyword = ?8, enabled = ?9, alert = ?10, trigger_mode = ?11
-      WHERE id = ?12`,
+            timeout = ?6, expect_status = ?7, keyword = ?8, enabled = ?9, alert = ?10, trigger_mode = ?11,
+            retry_count = ?12, retry_interval = ?13
+      WHERE id = ?14`,
   )
     .bind(
       v.name,
@@ -489,6 +517,8 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
       v.enabled,
       v.alert,
       v.trigger,
+      v.retryCount,
+      v.retryInterval,
       id,
     )
     .run();
@@ -500,6 +530,8 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
     url: v.url,
     enabled: v.enabled,
     timeout: v.timeout,
+    retryCount: v.retryCount,
+    retryInterval: v.retryInterval,
     schedule: JSON.parse(v.scheduleJson),
   };
 
@@ -597,15 +629,8 @@ app.post('/api/monitors/:id/test', requireAuth, async (c) => {
   const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
   if (!row) return c.json({ error: '监控项不存在' }, 404);
 
-  const monitor = {
-    id,
-    url: row.url,
-    method: row.method,
-    timeout: row.timeout,
-    expect_status: row.expect_status,
-    keyword: row.keyword,
-  };
-  const result = await runCheck(monitor);
+  const monitor = checkInputFromRow(row);
+  const result = await runCheckWithRetry(monitor);
   await recordCheck(c.env, monitor, result, 'manual');
   return c.json({ success: true, result });
 });
@@ -804,6 +829,8 @@ app.post('/api/monitors/:id/direct', requireAuth, async (c) => {
     url: row.url,
     enabled: Boolean(row.enabled),
     timeout: row.timeout,
+    retryCount: row.retry_count ?? 0,
+    retryInterval: row.retry_interval ?? 3,
     schedule: JSON.parse(row.schedule_json || '{}'),
   };
 
@@ -875,6 +902,8 @@ app.post('/api/cron/import', requireAuth, async (c) => {
             url: v.url,
             enabled: v.enabled,
             timeout: v.timeout,
+            retryCount: v.retryCount,
+            retryInterval: v.retryInterval,
             schedule: JSON.parse(v.scheduleJson),
             // 少了这个回调地址会是 /api/hit?id=..&k=undefined，验签必失败
             hitKey: await hitKeyFor(c.env, id),
@@ -903,6 +932,8 @@ app.post('/api/monitors/:id/rebuild', requireAuth, async (c) => {
     url: row.url,
     enabled: Boolean(row.enabled),
     timeout: row.timeout,
+    retryCount: row.retry_count ?? 0,
+    retryInterval: row.retry_interval ?? 3,
     schedule: JSON.parse(row.schedule_json || '{}'),
   };
 
@@ -1033,23 +1064,20 @@ async function runCfChecks(env, at = new Date()) {
     .slice(0, CF_MAX_PER_TICK);
   if (!due.length) return 0;
 
-  await Promise.all(
-    due.map(async (row) => {
-      try {
-        const result = await runCheck({
-          id: row.id,
-          url: row.url,
-          method: row.method,
-          timeout: row.timeout,
-          expect_status: row.expect_status,
-          keyword: row.keyword,
-        });
-        await handleResult(env, row, result, 'cloudflare');
-      } catch (e) {
-        console.error('cf check failed', row.id, e?.message);
-      }
-    }),
-  );
+  // 免费版 Workers 同时打开的连接数有限，分批跑，别一次开几十个连接
+  const BATCH = 5;
+  for (let i = 0; i < due.length; i += BATCH) {
+    await Promise.all(
+      due.slice(i, i + BATCH).map(async (row) => {
+        try {
+          const result = await runCheckWithRetry(checkInputFromRow(row));
+          await handleResult(env, row, result, 'cloudflare');
+        } catch (e) {
+          console.error('cf check failed', row.id, e?.message);
+        }
+      }),
+    );
+  }
   return due.length;
 }
 
@@ -1088,20 +1116,12 @@ app.get('/api/hit', async (c) => {
   if (!row) return c.json({ ok: false, error: 'not found' }, 404);
   if (!row.enabled) return c.json({ ok: true, skipped: 'disabled' });
 
-  const monitor = {
-    id,
-    url: row.url,
-    method: row.method,
-    timeout: row.timeout,
-    expect_status: row.expect_status,
-    keyword: row.keyword,
-  };
-
-  const result = await runCheck(monitor);
+  const monitor = checkInputFromRow(row);
+  const result = await runCheckWithRetry(monitor);
   await handleResult(c.env, row, result, 'cron-job.org');
 
   // 永远返回 200：cron-job.org 连续失败会自动停用 job，告警交给本站
-  return c.json({ ok: result.ok, status: result.status, duration: result.duration });
+  return c.json({ ok: result.ok, status: result.status, duration: result.duration, attempts: result.attempts });
 });
 
 function escapeHtml(s) {

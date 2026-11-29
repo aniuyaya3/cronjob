@@ -404,3 +404,5 @@ html[data-theme="light"] .btn .ico-moon { display: block; }
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }
+
+.beat span.nodata { opacity: 0.3; }

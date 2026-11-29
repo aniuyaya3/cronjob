@@ -110,6 +110,34 @@ export async function runCheck(monitor) {
   return { ok, status, duration, error, checkedAt: started };
 }
 
+/* ------------------------------------------------------------------ *
+ * 失败重试
+ * ------------------------------------------------------------------ */
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 带重试的检查：失败后按 retry_interval 秒重试，最多 retry_count 次。
+ * 返回结构与 runCheck 一致，额外带 attempts（实际尝试次数）。
+ */
+export async function runCheckWithRetry(monitor) {
+  const retries = Math.max(0, Math.min(5, Number(monitor.retry_count) || 0));
+  const interval = Math.max(1, Math.min(30, Number(monitor.retry_interval) || 3));
+
+  let result;
+  for (let i = 0; i <= retries; i++) {
+    result = await runCheck(monitor);
+    result.attempts = i + 1;
+    if (result.ok) break;
+    if (i < retries) await sleep(interval * 1000);
+  }
+
+  if (!result.ok && result.attempts > 1) {
+    result.error = `${result.error || '检查失败'}（已重试 ${result.attempts - 1} 次仍失败）`;
+  }
+  return result;
+}
+
 /** 写入一条检查记录，并更新 monitor 的冗余字段 */
 export async function recordCheck(env, monitor, result, source = 'cron-job.org') {
   const now = Date.now();

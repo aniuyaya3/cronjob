@@ -5,7 +5,6 @@
 
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
-const TZ_OFFSET = 8 * HOUR; // 心跳按香港/北京时间切天
 
 const WINDOWS = {
   h24: DAY,
@@ -13,10 +12,8 @@ const WINDOWS = {
   d30: 30 * DAY,
 };
 
-/** 本地日序号（用于按天分桶） */
-function localDay(ts) {
-  return Math.floor((ts + TZ_OFFSET) / DAY);
-}
+/** 状态页每张卡片显示多少个「一次检查一个」的灯 */
+export const HEARTBEAT_POINTS = 40;
 
 /**
  * @param {D1Database} db
@@ -68,62 +65,27 @@ export async function loadStats(db, ids, now = Date.now()) {
     m.total[r.bucket] = r.total;
   }
 
-  // 2) 30 天心跳（按天分桶）
-  const hbRows = await db
-    .prepare(
-      `SELECT monitor_id, ts, ok, duration
-         FROM checks
-        WHERE monitor_id IN (${placeholders}) AND ts >= ?
-        ORDER BY ts ASC`,
-    )
-    .bind(...ids, now - WINDOWS.d30)
-    .all();
-
-  const buckets = new Map(); // `${mid}:${day}` -> {ok,total,sum}
-  for (const r of hbRows.results || []) {
-    const key = `${r.monitor_id}:${localDay(r.ts)}`;
-    let b = buckets.get(key);
-    if (!b) {
-      b = { ok: 0, total: 0, sum: 0 };
-      buckets.set(key, b);
-    }
-    b.total += 1;
-    b.ok += r.ok ? 1 : 0;
-    b.sum += r.duration || 0;
-  }
-
-  const todayDay = localDay(now);
-  for (const id of ids) {
-    const arr = [];
-    for (let i = 29; i >= 0; i--) {
-      const day = todayDay - i;
-      const b = buckets.get(`${id}:${day}`);
-      arr.push({
-        day,
-        total: b?.total || 0,
-        ok: b?.ok || 0,
-        avgMs: b?.total ? Math.round(b.sum / b.total) : null,
-      });
-    }
-    out[id].heartbeat = arr;
-  }
-
-  // 3) 最近若干次检查（每项取最近 30 条，用于展开明细）
+  // 2) 最近 N 次检查：每次检查一个灯（不再按天合并成一个灯）
+  //    用窗口函数一次取每项最近 N 条，避免 N+1 查询
   const recentRows = await db
     .prepare(
       `SELECT monitor_id, ts, ok, status, duration, error, source
-         FROM checks
-        WHERE monitor_id IN (${placeholders}) AND ts >= ?
-        ORDER BY ts DESC
-        LIMIT 600`,
+         FROM (
+           SELECT monitor_id, ts, ok, status, duration, error, source,
+                  ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY ts DESC) AS rn
+             FROM checks
+            WHERE monitor_id IN (${placeholders}) AND ts >= ?
+         )
+        WHERE rn <= ?
+        ORDER BY monitor_id, ts ASC`,
     )
-    .bind(...ids, now - WINDOWS.d30)
+    .bind(...ids, now - WINDOWS.d30, HEARTBEAT_POINTS)
     .all();
 
   for (const r of recentRows.results || []) {
     const m = out[r.monitor_id];
-    if (!m || m.lastChecks.length >= 30) continue;
-    m.lastChecks.push({
+    if (!m) continue;
+    m.heartbeat.push({
       ts: r.ts,
       ok: Boolean(r.ok),
       status: r.status,
@@ -131,6 +93,11 @@ export async function loadStats(db, ids, now = Date.now()) {
       error: r.error,
       source: r.source,
     });
+  }
+
+  for (const id of ids) {
+    // 展开明细用「最新在前」，最多 30 条
+    out[id].lastChecks = out[id].heartbeat.slice(-30).reverse();
   }
 
   return out;
