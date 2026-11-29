@@ -4,6 +4,7 @@
  *
  * 免费账号限制：100 次 API 调用/天（赞助会员 5000）。
  * 所以本模块只在「用户显式操作」时调用，绝不定时轮询。
+ * 另有限速：PUT /jobs（创建）1 次/秒、5 次/分钟；其余 5 次/秒。
  */
 
 const DEFAULT_BASE = 'https://api.cron-job.org';
@@ -26,7 +27,7 @@ export function createClient(env) {
   }
   const base = (env.CRON_API_BASE || DEFAULT_BASE).replace(/\/$/, '');
 
-  async function request(method, path, body) {
+  async function request(method, path, body, attempt = 0) {
     let res;
     try {
       res = await fetch(base + path, {
@@ -51,11 +52,19 @@ export function createClient(env) {
     }
 
     if (!res.ok) {
+      // 429：批量建任务时很容易撞上「5 次/分钟」，等一下重试比直接失败好
+      if (res.status === 429 && attempt < 2) {
+        const retryAfter = Number(res.headers.get('Retry-After')) || 0;
+        const waitMs = Math.min(25000, retryAfter > 0 ? retryAfter * 1000 : 12000);
+        await new Promise((r) => setTimeout(r, waitMs));
+        return request(method, path, body, attempt + 1);
+      }
+
       const detail = json?.error || json?.message || text.slice(0, 200) || '';
       let hint = '';
       if (res.status === 401) hint = '（API key 无效）';
       if (res.status === 403) hint = '（API key 被 IP 限制，或没有权限）';
-      if (res.status === 429) hint = '（超出调用配额或频率限制）';
+      if (res.status === 429) hint = '（超出调用配额或频率限制，已自动重试仍未通过）';
       throw new CronApiError(`cron-job.org ${res.status}${hint} ${detail}`.trim(), res.status);
     }
     return json || {};

@@ -35,7 +35,7 @@ const t = async (name, fn) => {
 
 /* ---------------- 假 cron-job.org ---------------- */
 
-const cronState = { jobs: new Map(), nextId: 100, requests: [], apiCalls: 0 };
+const cronState = { jobs: new Map(), nextId: 100, requests: [], apiCalls: 0, failPut: 0 };
 
 const cronServer = http.createServer((req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${CRON_PORT}`);
@@ -49,13 +49,17 @@ const cronServer = http.createServer((req, res) => {
         return {};
       }
     };
-    const send = (code, obj) => {
-      res.writeHead(code, { 'Content-Type': 'application/json' });
+    const send = (code, obj, headers = {}) => {
+      res.writeHead(code, { 'Content-Type': 'application/json', ...headers });
       res.end(JSON.stringify(obj));
     };
 
     if (url.pathname === '/__requests') {
       return send(200, { requests: cronState.requests, apiCalls: cronState.apiCalls });
+    }
+    if (url.pathname === '/__failput') {
+      cronState.failPut = Number(url.searchParams.get('n') || 1);
+      return send(200, { ok: true });
     }
     if (url.pathname === '/__reset') {
       cronState.requests = [];
@@ -70,6 +74,10 @@ const cronServer = http.createServer((req, res) => {
 
     const m = /^\/jobs\/(\d+)$/.exec(url.pathname);
     if (req.method === 'PUT' && url.pathname === '/jobs') {
+      if (cronState.failPut > 0) {
+        cronState.failPut--;
+        return send(429, { error: 'rate limit exceeded' }, { 'Retry-After': '1' });
+      }
       const id = cronState.nextId++;
       cronState.jobs.set(id, { jobId: id, ...json().job });
       return send(200, { jobId: id });
@@ -587,6 +595,17 @@ async function main() {
     assert.equal(r.json.skipped, 3);
     const preview = await call('/api/migrate/legacy');
     assert.equal(preview.json.pending, 0);
+  });
+
+  await t('撞上 429 限速会自动等待重试', async () => {
+    await fetch(`http://127.0.0.1:${CRON_PORT}/__failput?n=1`);
+    const r = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: '重试站', url: `http://127.0.0.1:${TARGET_PORT}/retry`, cron: '*/5 * * * *' },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.warning, null, '应该重试成功而不是报错');
+    assert.ok(r.json.jobId, '重试后仍应拿到 jobId');
   });
 
   console.log('\n登出');
