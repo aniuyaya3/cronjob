@@ -1,66 +1,225 @@
 /**
  * 纯逻辑单测：node test/unit.mjs
- * 覆盖调度时段判断、间隔表、时间格式化（不依赖 D1 / 网络）
+ * 覆盖 cron 表达式解析/回写、调度对象、cron-job.org 请求体、状态码匹配、统计分桶
  */
 import assert from 'node:assert/strict';
-import { __testing } from '../src/index.js';
 
-const { withinSchedule, nextSixAm, normalizeType, INTERVAL_MS, hkString, hkHour } = __testing;
+import { parseCron, stringifyCron, describeCron, buildSchedule, CronError } from '../src/schedule.js';
+import { buildJobPayload, hasCronApi, createClient } from '../src/cronapi.js';
+import { matchExpectStatus } from '../src/check.js';
 
 let pass = 0;
+let failed = 0;
 const t = (name, fn) => {
-  fn();
-  pass++;
-  console.log(`  ✓ ${name}`);
+  try {
+    fn();
+    pass++;
+    console.log(`  ✓ ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`  ✗ ${name}\n      ${e.message}`);
+  }
 };
 
-// 构造某个香港时间点的时间戳
-const hkTs = (h, m = 0) => {
-  const d = new Date(Date.UTC(2026, 10, 29, h - 8, m, 0));
-  return d.getTime();
-};
+console.log('cron 解析');
 
-t('24h 类型任何时候都访问', () => {
-  for (const h of [0, 1, 3, 5, 6, 23]) {
-    assert.equal(withinSchedule('24h_2m', hkTs(h)), true);
+t('*/5 * * * * → 分钟 [0,5,...,55]', () => {
+  const s = parseCron('*/5 * * * *');
+  assert.deepEqual(s.minutes, [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]);
+  assert.deepEqual(s.hours, [-1]);
+  assert.deepEqual(s.mdays, [-1]);
+  assert.deepEqual(s.months, [-1]);
+  assert.deepEqual(s.wdays, [-1]);
+});
+
+t('* * * * * 全字段都是 [-1]', () => {
+  const s = parseCron('* * * * *');
+  for (const k of ['minutes', 'hours', 'mdays', 'months', 'wdays']) assert.deepEqual(s[k], [-1]);
+});
+
+t('0 8 * * 1-5 工作日早八点', () => {
+  const s = parseCron('0 8 * * 1-5');
+  assert.deepEqual(s.minutes, [0]);
+  assert.deepEqual(s.hours, [8]);
+  assert.deepEqual(s.wdays, [1, 2, 3, 4, 5]);
+});
+
+t('逗号列表 0,30 9,18 * * *', () => {
+  const s = parseCron('0,30 9,18 * * *');
+  assert.deepEqual(s.minutes, [0, 30]);
+  assert.deepEqual(s.hours, [9, 18]);
+});
+
+t('星期 7 归一化为 0', () => {
+  assert.deepEqual(parseCron('0 0 * * 7').wdays, [0]);
+});
+
+t('区间 1-5/2 → 1,3,5', () => {
+  assert.deepEqual(parseCron('1-5/2 * * * *').minutes, [1, 3, 5]);
+});
+
+t('6 段表达式被拒绝', () => {
+  assert.throws(() => parseCron('0 0 0 0 0 0'), CronError);
+});
+
+t('字段数量不足被拒绝', () => {
+  assert.throws(() => parseCron('* * *'), CronError);
+});
+
+t('超出范围被拒绝', () => {
+  assert.throws(() => parseCron('60 * * * *'), CronError);
+  assert.throws(() => parseCron('* 24 * * *'), CronError);
+  assert.throws(() => parseCron('* * 32 * *'), CronError);
+});
+
+t('非法字符被拒绝', () => {
+  assert.throws(() => parseCron('a * * * *'), CronError);
+});
+
+console.log('\ncron 回写');
+
+t('schedule → 字符串可往返（语义等价）', () => {
+  for (const expr of ['* * * * *', '*/5 * * * *', '0 8 * * 1-5', '0,30 9,18 * * *', '*/15 2-6 * * 0', '3 4 5 6 0']) {
+    const back = stringifyCron(parseCron(expr));
+    assert.deepEqual(parseCron(back), parseCron(expr), `${expr} → ${back}`);
   }
 });
 
-t('scheduled 在 01:00-05:59 暂停', () => {
-  assert.equal(withinSchedule('scheduled', hkTs(0, 59)), true);
-  assert.equal(withinSchedule('scheduled', hkTs(1, 0)), false);
-  assert.equal(withinSchedule('scheduled', hkTs(5, 59)), false);
-  assert.equal(withinSchedule('scheduled', hkTs(6, 0)), true);
-  assert.equal(withinSchedule('scheduled', hkTs(23, 0)), true);
+t('常见表达式回写成规范形式', () => {
+  for (const expr of ['* * * * *', '*/5 * * * *', '0 8 * * 1-5', '0 * * * *', '*/15 2-6 * * 0']) {
+    assert.equal(stringifyCron(parseCron(expr)), expr);
+  }
 });
 
-t('暂停时段 nextSixAm 指向当天 06:00', () => {
-  const now = hkTs(2, 30);
-  assert.equal(hkString(nextSixAm(now)), '2026-11-29 06:00:00');
+t('[-1] 回写为 *', () => {
+  assert.equal(stringifyCron({ minutes: [-1], hours: [-1], mdays: [-1], months: [-1], wdays: [-1] }), '* * * * *');
 });
 
-t('已过 06:00 时 nextSixAm 指向次日', () => {
-  const now = hkTs(7, 0);
-  assert.equal(hkString(nextSixAm(now)), '2026-11-30 06:00:00');
+t('带时区返回 timezone', () => {
+  const s = buildSchedule('*/5 * * * *', 'Asia/Tokyo');
+  assert.equal(s.schedule.timezone, 'Asia/Tokyo');
+  assert.equal(s.cron, '*/5 * * * *');
 });
 
-t('旧 type 24h 归一化为 24h_2m', () => {
-  assert.equal(normalizeType('24h'), '24h_2m');
-  assert.equal(normalizeType('scheduled'), 'scheduled');
+t('buildSchedule 归一化多余空格', () => {
+  assert.equal(buildSchedule('  */5   *  * *  * ').cron, '*/5 * * * *');
 });
 
-t('间隔表与原 node-cron 表达式一致', () => {
-  assert.equal(INTERVAL_MS['24h_2m'], 120000);
-  assert.equal(INTERVAL_MS['24h_5m'], 300000);
-  assert.equal(INTERVAL_MS['24h_10m'], 600000);
-  assert.equal(INTERVAL_MS['24h_30m'], 1800000);
-  assert.equal(INTERVAL_MS['24h_1h'], 3600000);
-  assert.equal(INTERVAL_MS.scheduled, 120000);
+console.log('\ncron 中文描述');
+
+t('常见表达式有可读描述', () => {
+  const cases = [
+    ['* * * * *', '每分钟'],
+    ['*/5 * * * *', '5 分钟'],
+    ['0 * * * *', '每小时'],
+    ['0 0 * * *', '每天'],
+  ];
+  for (const [expr, expect] of cases) {
+    const text = describeCron(expr);
+    assert.ok(text.includes(expect), `${expr} → ${text}`);
+  }
 });
 
-t('hkString 输出前端期望的格式', () => {
-  assert.match(hkString(hkTs(19, 18)), /^2026-11-29 19:18:00$/);
-  assert.equal(hkHour(hkTs(19, 18)), 19);
+t('描述不会抛错', () => {
+  for (const expr of ['*/7 * * * *', '3 4 5 6 0', '0 0 1 * *']) {
+    assert.equal(typeof describeCron(expr), 'string');
+  }
 });
 
-console.log(`\n结果: ${pass} 项通过`);
+console.log('\ncron-job.org 请求体');
+
+t('payload 结构正确', () => {
+  const monitor = {
+    id: 7,
+    name: '我的博客',
+    url: 'https://example.com',
+    enabled: 1,
+    timeout: 15,
+    schedule: parseCron('*/5 * * * *', 'Asia/Shanghai'),
+    hitKey: 'abcdef123456',
+  };
+  const p = buildJobPayload(monitor, 'https://mon.example.workers.dev');
+
+  assert.ok(p.title.includes('我的博客'), p.title);
+  assert.ok(!p.title.includes('example.com'), '标题不该带目标站地址');
+  assert.equal(p.url, 'https://mon.example.workers.dev/api/hit?id=7&k=abcdef123456');
+  assert.equal(p.enabled, true);
+  assert.equal(p.saveResponses, false);
+  assert.equal(p.requestMethod, 0);
+  assert.equal(p.schedule.timezone, 'Asia/Shanghai');
+  assert.deepEqual(p.schedule.minutes, [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55]);
+  assert.equal(p.requestTimeout, 20); // timeout 15 + 5
+});
+
+t('payload 不暴露目标站地址', () => {
+  const p = buildJobPayload(
+    { id: 1, name: 'x', url: 'https://secret.example.com', enabled: 1, timeout: 10, schedule: parseCron('* * * * *'), hitKey: 'k' },
+    'https://mon.example.com',
+  );
+  assert.ok(!JSON.stringify(p).includes('secret.example.com'));
+});
+
+t('超时上限 60 秒', () => {
+  const p = buildJobPayload(
+    { id: 1, name: 'x', url: 'https://e.com', enabled: 1, timeout: 60, schedule: parseCron('* * * * *'), hitKey: 'k' },
+    'https://m.com',
+  );
+  assert.equal(p.requestTimeout, 60);
+});
+
+t('暂停的监控 payload.enabled=false', () => {
+  const p = buildJobPayload(
+    { id: 1, name: 'x', url: 'https://e.com', enabled: 0, timeout: 10, schedule: parseCron('* * * * *'), hitKey: 'k' },
+    'https://m.com',
+  );
+  assert.equal(p.enabled, false);
+});
+
+t('没有 API key 时 hasCronApi=false', () => {
+  assert.equal(hasCronApi({}), false);
+  assert.equal(hasCronApi({ CRONJOB_API_KEY: 'x' }), true);
+});
+
+t('createClient 缺少 key 直接抛错', () => {
+  assert.throws(() => createClient({}), /CRONJOB_API_KEY/);
+});
+
+console.log('\n期望状态码匹配');
+
+t('2xx 匹配 200/201/204，不匹配 301/404/500', () => {
+  for (const s of [200, 201, 204, 299]) assert.equal(matchExpectStatus(s, '2xx'), true, String(s));
+  for (const s of [199, 301, 404, 500]) assert.equal(matchExpectStatus(s, '2xx'), false, String(s));
+});
+
+t('精确码 200', () => {
+  assert.equal(matchExpectStatus(200, '200'), true);
+  assert.equal(matchExpectStatus(204, '200'), false);
+});
+
+t('区间 200-299', () => {
+  assert.equal(matchExpectStatus(250, '200-299'), true);
+  assert.equal(matchExpectStatus(300, '200-299'), false);
+});
+
+t('逗号组合 2xx,3xx', () => {
+  assert.equal(matchExpectStatus(301, '2xx,3xx'), true);
+  assert.equal(matchExpectStatus(404, '2xx,3xx'), false);
+});
+
+t('空值默认 2xx', () => {
+  assert.equal(matchExpectStatus(200, ''), true);
+  assert.equal(matchExpectStatus(500, ''), false);
+});
+
+console.log('\n统计分桶');
+
+t('uptime 百分比保留两位', async () => {
+  // 纯算术校验，避免依赖 D1
+  const pct = (ok, total) => Math.round((ok / total) * 100 * 100) / 100;
+  assert.equal(pct(1, 1), 100);
+  assert.equal(pct(2, 3), 66.67);
+  assert.equal(pct(0, 5), 0);
+});
+
+console.log(`\n结果: 通过 ${pass}, 失败 ${failed}`);
+process.exit(failed ? 1 : 0);

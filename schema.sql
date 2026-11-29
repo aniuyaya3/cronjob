@@ -1,33 +1,45 @@
--- Auto-access-system / Cloudflare Workers 版 D1 schema
--- 执行：npx wrangler d1 execute <你的库名> --remote --file=schema.sql
--- 提示：新版本 Worker 首次请求会自动建表，这一步可以跳过
+-- Auto-access / 站点监控 · D1 schema
+-- 用法：npx wrangler d1 execute <库名> --remote --file=schema.sql
+-- 说明：Worker 首次请求会自动建表（ensureSchema），这一步只是保险，可跳过。
 
-CREATE TABLE IF NOT EXISTS urls (
+CREATE TABLE IF NOT EXISTS monitors (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  name          TEXT    NOT NULL,
+  url           TEXT    NOT NULL,
+  method        TEXT    NOT NULL DEFAULT 'GET',
+  cron          TEXT    NOT NULL DEFAULT '*/5 * * * *',
+  timezone      TEXT    NOT NULL DEFAULT 'Asia/Shanghai',
+  schedule_json TEXT    NOT NULL DEFAULT '{}',
+  timeout       INTEGER NOT NULL DEFAULT 15,
+  expect_status TEXT    NOT NULL DEFAULT '2xx',
+  keyword       TEXT,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  alert         INTEGER NOT NULL DEFAULT 1,
+  job_id        INTEGER,
+  last_ts       INTEGER NOT NULL DEFAULT 0,
+  last_ok       INTEGER,
+  last_status   INTEGER,
+  last_duration INTEGER,
+  last_error    TEXT,
+  last_alert    INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_monitors_enabled ON monitors(enabled);
+
+CREATE TABLE IF NOT EXISTS checks (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  url        TEXT    NOT NULL,
-  name       TEXT    NOT NULL,
-  type       TEXT    NOT NULL DEFAULT '24h_2m',
-  active     INTEGER NOT NULL DEFAULT 1,
-  last_run   INTEGER NOT NULL DEFAULT 0,   -- 上次访问时间(ms)
-  next_run   INTEGER NOT NULL DEFAULT 0,   -- 下次应访问时间(ms)，调度索引用
-  last_alert INTEGER NOT NULL DEFAULT 0,   -- 上次 TG 告警时间(ms)，用于冷却
-  created_at INTEGER NOT NULL DEFAULT 0
+  monitor_id INTEGER NOT NULL,
+  ts         INTEGER NOT NULL,
+  ok         INTEGER NOT NULL,
+  status     INTEGER,
+  duration   INTEGER,
+  error      TEXT,
+  source     TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_urls_active ON urls(active, type);
-CREATE INDEX IF NOT EXISTS idx_urls_next ON urls(active, next_run);
-
-CREATE TABLE IF NOT EXISTS logs (
-  id        INTEGER PRIMARY KEY AUTOINCREMENT,
-  url       TEXT    NOT NULL,
-  status    TEXT,
-  type      TEXT,
-  ts        INTEGER NOT NULL,              -- 毫秒时间戳，用于排序/清理
-  timestamp TEXT    NOT NULL,              -- 前端展示用 'YYYY-MM-DD HH:mm:ss' (Asia/Hong_Kong)
-  error     TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_checks_mid_ts ON checks(monitor_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_checks_ts ON checks(ts DESC);
 
 CREATE TABLE IF NOT EXISTS config (
   key   TEXT PRIMARY KEY,

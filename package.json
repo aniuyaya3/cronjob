@@ -1,16 +1,15 @@
 {
   "name": "auto-access-cf",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "db:init": "wrangler d1 execute auto-access --remote --file=schema.sql",
-    "db:init:local": "wrangler d1 execute auto-access --local --file=schema.sql",
+    "db:init": "wrangler d1 execute cron --remote --file=schema.sql",
+    "db:init:local": "wrangler d1 execute cron --local --file=schema.sql",
     "test": "node test/unit.mjs",
-    "smoke": "sh scripts/run-local.sh",
-    "smoke:cron": "sh scripts/smoke-cron.sh",
+    "test:e2e": "node test/integration.mjs",
     "preflight": "sh scripts/preflight.sh"
   },
   "dependencies": {

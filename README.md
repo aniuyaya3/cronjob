@@ -1,212 +1,195 @@
-# Auto-access-system on Cloudflare Workers
+# 站点监控 · Cloudflare Workers 版
 
-把 [eooce/Auto-access-system](https://github.com/eooce/Auto-access-system)（Express + node-cron + 本地 JSON）
-改写成可以直接跑在 Cloudflare Workers 上的版本：**Hono + D1 + Cron Triggers / 外部 tick**。
+一个跑在 Cloudflare Workers 上的轻量站点可用性监控：uptime-kuma 风格的心跳条和在线率，**零成本、零服务器**。
 
-前端 `public/` 三件套原封不动复用，UI 和交互跟原版一致。
-
----
-
-## 先说清楚：哪些是你的，哪些是我的
-
-| 文件 | 归属 | 仓库更新会不会碰 |
-|---|---|---|
-| `wrangler.toml` | **你的** | ❌ 不会。所有名字、ID、开关都在这里，我不改 |
-| `.dev.vars` | **你的** | ❌ 不会（已在 `.gitignore`） |
-| `wrangler.toml.example` | 我的 | ✅ 模板，只在这里改默认值 |
-| `src/index.js` / `public/` / `schema.sql` / `scripts/` | 我的 | ✅ 会更新，逻辑改动都在这 |
-
-Worker 叫什么、数据库叫什么，**完全由你决定**，代码里没有任何硬编码的名字。
-想彻底让 `wrangler.toml` 脱离版本控制（推荐，这样以后连冲突都不会有）：
-
-```bash
-git rm --cached wrangler.toml
-echo "wrangler.toml" >> .gitignore
-git commit -m "chore: wrangler.toml 转为本地私有配置"
-```
-
-`.gitignore` 里已经预留了这一行，取消注释即可。
+调度交给 [cron-job.org](https://cron-job.org) 的 REST API（每个监控项独立 cron，时间自己定），抓取和记录由 Worker 完成，数据存在 D1，前端是 Worker 里的静态页。
 
 ---
 
-## 为什么不能原样部署，这里改了什么
+## 为什么这么设计
 
-| 原实现 | Workers 上的问题 | 本项目的做法 |
-|---|---|---|
-| `node-cron` / `setInterval` 常驻定时器 | Worker 没有常驻进程，请求结束即冻结 | Cron Trigger（每分钟）+ `GET /api/tick` 外部触发 |
-| `fs.writeFileSync(urls.json)` | 没有可写文件系统 | D1（`urls` / `logs` / `config` 三张表） |
-| `express-session` 内存会话 | 多 isolate，登录态会丢 | HMAC 签名 Cookie（7 天，HttpOnly） |
-| `https.Agent({rejectUnauthorized:false})` | Workers 无法关闭 TLS 校验 | 去掉；自签证书站点会抓取失败（记 `CERTERROR`） |
-| `express` 路由 | 跑不了 | Hono（API 路径与响应结构 1:1 对齐原版） |
+Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不起来，所以「谁来按时叫醒 Worker」必须有外部角色。
 
-## 架构
+| 方案 | 结果 |
+| --- | --- |
+| Workers Cron Trigger | 只能用 wrangler.toml 里写死的表达式，用户没法在网页上改频率 |
+| 外部 ping 服务（cron-job.org） | ✅ 每个任务独立 cron、可在 UI 里改、有失败重试和日志 |
 
-```
-cron-job.org（可选，外部兜底）──┐
-                                ├─→ GET /api/tick  ──┐
-CF Cron Trigger（每分钟）───────┘                    │ 校验 token
-                                                     ↓
-                                   查 next_run 到期 → 原子抢占（UPDATE ... WHERE next_run <= now）
-                                                     ↓
-                                   立刻返回 {ok:true,due:N}   ← 平均 15ms
-                                                     ↓ ctx.waitUntil()
-                                   并发抓取（最多 40 个/次，8s 超时）
-                                                     ↓
-                                   批量写 logs + 失败推 Telegram（同 URL 10 分钟冷却）
-```
+代价是 cron-job.org 会看到我们的回调地址 —— 但它**看不到被监控的站点**：它只请求 `https://你的worker/api/hit?id=3&k=<签名>`，真正的目标 URL 只存在 D1 里。`k` 是 `HMAC(SESSION_SECRET, "hit.<id>")`，猜不出来；换掉 `SESSION_SECRET` 全部失效。
 
-**幂等**靠 `urls.next_run` 的原子 UPDATE 保证：CF cron 和 cron-job.org 同时打、或者重复打，都只会访问一次。
+**cron-job.org 免费账号 API 配额约 100 次/天**，所以本项目的原则是：**只在用户点按钮时调 API，绝不定时轮询**。
+
+---
+
+## 功能
+
+- 状态页（公开）：30 天心跳条、24h / 7d / 30d 在线率、平均响应时间、最近检查
+- 管理页（登录后）：增删改监控项、暂停/启用、立即测试、cron 表达式预设
+- 每个监控项自动在 cron-job.org 建/改/删 job，本地与远端保持一致
+- 期望状态码（`2xx` / `200` / `200-299` / `2xx,3xx`）、内容关键字校验、超时设置
+- 故障推送 Telegram（10 分钟冷却），恢复时立刻再推一条
+- 检查记录保留 90 天，每天由 Cron Trigger 自动清理
 
 ---
 
 ## 部署
 
-### 0. 自检（推荐先跑）
+### 0. 准备
 
 ```bash
 npm install
-cp wrangler.toml.example wrangler.toml     # 已经有自己的 wrangler.toml 就跳过
-sh scripts/preflight.sh
 ```
 
-它会读你的 `wrangler.toml`，检查名字填了没、`database_id` 是不是合法 UUID，
-然后**按你的名字**生成下一步命令。`The string did not match the expected pattern`
-这类报错基本都被它提前挡住。
+需要一个 Cloudflare 账号（免费版够用）和一个 [cron-job.org](https://cron-job.org) 账号（免费）。
 
-### 1. 填你自己的名字和数据库
+### 1. 拿 cron-job.org 的 API key
+
+登录 cron-job.org → 右上角 **Settings** → **API key** → 复制。
+
+> 这个 key 有全部 job 的读写权限，只存在 Worker 的 secret 里。
+
+### 2. 建 D1 库
+
+```bash
+npx wrangler d1 create cron
+```
+
+把返回的 `database_id` 填进 `wrangler.toml`（或先 `cp wrangler.toml.example wrangler.toml` 再填三处 `REPLACE_ME`）。
+
+> 建表不用手动做：Worker 第一次请求会自动建。
+
+### 3. 登录 Cloudflare
 
 ```bash
 npx wrangler login
-npx wrangler d1 create 你想起的库名        # 拿返回的 database_id
-npx wrangler d1 list                      # 或者从现有库里挑一个
 ```
 
-然后编辑 `wrangler.toml`（**这是你的文件，随便改**）：
-
-```toml
-name = "你想起的 Worker 名"                # 决定 deploy 更新哪个 Worker
-[[d1_databases]]
-binding = "DB"                            # 这个别改，代码里用的就是 DB
-database_name = "你想起的库名"
-database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"   # 必须是 UUID
-```
-
-> `database_id` 必须是带横线的 36 位 UUID。填占位符或库名会报
-> `The string did not match the expected pattern.`
-
-### 2. 建表（可以跳过）
+### 4. 设置 secrets
 
 ```bash
-npx wrangler d1 execute 你的库名 --remote --file=schema.sql
+npx wrangler secret put ADMIN_PASSWORD      # 登录密码，自己定
+npx wrangler secret put SESSION_SECRET      # openssl rand -hex 32
+npx wrangler secret put CRONJOB_API_KEY     # 第 1 步复制的 key
 ```
 
-新版本 Worker 第一次收到请求会自己 `CREATE TABLE IF NOT EXISTS`，
-所以**忘了跑也不会 500**，只是首请求多几十毫秒。
+可选：`TG_CHAT_ID`、`TG_BOT_TOKEN`（Telegram 告警）。
 
-### 3. 设 secrets
-
-```bash
-npx wrangler secret put ADMIN_PASSWORD    # 登录密码，必填
-npx wrangler secret put SESSION_SECRET    # openssl rand -hex 32
-npx wrangler secret put TICK_TOKEN        # 可选，外部 tick 口令
-```
-
-### 4. 部署
+### 5. 部署
 
 ```bash
 npx wrangler deploy
 ```
 
-打开 `https://<你的 Worker 名>.<你的子域>.workers.dev`，用 `ADMIN_USERNAME` + `ADMIN_PASSWORD` 登录。
+打开 `https://<worker>.<你的子域>.workers.dev`，点右上角「登录」，用 `admin` + 你设的密码进去，新建第一个监控。
 
-> **建议 Workers Paid（$5/月）**：免费版单次调用 CPU 上限 10ms，抓 40 个 URL 时可能踩线；
-> 付费版 30s，subrequest 上限也从 50 提到 1000。
-
----
-
-## 接 cron-job.org（可选，但推荐当兜底）
-
-CF 自带 cron 偶尔会延迟几分钟，加一个外部触发等于双保险。
-
-1. [cron-job.org](https://cron-job.org) 新建 cronjob：
-   - URL：`https://<你的 Worker 域名>/api/tick`
-   - 间隔：**每 1 分钟**
-   - 请求头：`X-Tick-Token: <你的 TICK_TOKEN>`
-   - 失败通知：开启邮件
-2. **给 `/api/tick` 加 WAF 白名单**（Cloudflare 面板 → Security → WAF → 自定义规则）：
-
-   ```
-   (http.request.uri.path eq "/api/tick" and not ip.src in {116.203.134.67 116.203.129.16 23.88.105.37 128.140.8.200 91.99.23.109})
-   → Block
-   ```
-   IP 列表来自 `https://api.cron-job.org/executor-nodes.json`，会变，定期核对。
-
-两个必须知道的坑：
-
-- **cron-job.org 连续失败 25 次会自动停用 job**。所以 `/api/tick` 内部出错时也返回 `200 {ok:true,error:"logged"}`，绝不返回 5xx。
-- cron-job.org 单次请求 **30 秒超时、只读 64KB 输出**。tick 已经秒回 + `waitUntil` 后台抓取，天然满足。
-
-只用 cron-job.org 不想用 CF cron？把 `wrangler.toml` 里的 `[triggers]` 整段删掉即可。
-
----
-
-## 本地开发 / 测试
+### 6. 自检
 
 ```bash
-cp wrangler.toml.example wrangler.toml     # 首次
-cp .dev.vars.example .dev.vars             # 首次，本地默认密码 admin123
-npx wrangler d1 execute 你的库名 --local --file=schema.sql   # 也可跳过
-npm run dev                                # http://127.0.0.1:8787
+sh scripts/preflight.sh          # 检查配置是否填全
+npx wrangler tail                # 看实时日志
 ```
 
-```bash
-node test/unit.mjs          # 纯逻辑单测（调度时段、间隔表、时间格式）—— 7 项
-sh scripts/run-local.sh     # API 全链路冒烟（本地靶站 + wrangler dev）—— 25 项
-sh scripts/smoke-cron.sh    # Cron Trigger + 与 tick 交叉去重 —— 4 项
-```
-
-实测：**36 项全通过**，`/api/tick` 15ms，打包 90.7 KiB（gzip 24 KiB）。
+管理页点「同步检查」可以核对本地 job 与 cron-job.org 是否一致（消耗 1 次 API 配额）。
 
 ---
 
-## 配置项
+## 页面
 
-| 名称 | 位置 | 说明 |
-|---|---|---|
-| `name` | wrangler.toml | Worker 名，你定 |
-| `ADMIN_USERNAME` | vars | 登录用户名，默认 `admin` |
-| `ADMIN_PASSWORD` | secret | 登录密码，**必填** |
-| `SESSION_SECRET` | secret | 会话签名密钥，**必填** |
-| `TICK_TOKEN` | secret | `/api/tick` 令牌，不填则 tick 不可用 |
-| `MAX_VISITS_PER_TICK` | vars | 单次 tick 最多抓多少，默认 40（免费版别超 45） |
-| `TG_CHAT_ID` / `TG_BOT_TOKEN` | secret | Telegram 默认配置，UI 里设置会覆盖它 |
+- `/` 状态页：所有监控项的心跳条，鼠标悬停看当天成功率
+- `#/admin` 管理页：需要登录
 
-登录接口有 5 次失败锁 5 分钟的限制。
+心跳条颜色：绿=当天全部正常，黄=部分失败，红=全挂，深灰=没数据。
 
-## API（与原版一致，前端零改动）
+---
+
+## API
 
 | 方法 | 路径 | 说明 |
-|---|---|---|
-| POST | `/api/login` `/api/logout` | 登录 / 登出 |
-| GET/POST | `/api/urls` | 列表 / 添加 |
-| POST | `/api/urls/batch` | 批量添加 |
-| PUT | `/api/urls/:id` | 启用/暂停 |
-| PUT | `/api/urls/:id/edit` | 编辑 |
-| DELETE | `/api/urls/:id` | 删除 |
-| GET/DELETE | `/api/logs` | 分页日志 / 清空 |
-| GET/POST | `/api/telegram/status` `/config` `/clear` `/enable` `/disable` | Telegram |
-| GET/POST | `/api/tick` | 调度入口（`X-Tick-Token`） |
-| GET | `/api/health` | 健康检查 |
+| --- | --- | --- |
+| `GET` | `/api/status` | 状态页数据（公开） |
+| `POST` | `/api/login` | 登录，下发 `aas_session` cookie |
+| `POST` | `/api/logout` | 登出 |
+| `GET` | `/api/monitors` | 监控项列表 + 统计（需登录） |
+| `POST` | `/api/monitors` | 新建（同时在 cron-job.org 建 job） |
+| `PUT` | `/api/monitors/:id` | 编辑（同步远端 job） |
+| `POST` | `/api/monitors/:id/toggle` | 暂停 / 启用 |
+| `POST` | `/api/monitors/:id/test` | 立即检查一次（来源记为 `manual`，会计入统计） |
+| `DELETE` | `/api/monitors/:id` | 删除（同时删远端 job 和历史） |
+| `GET` | `/api/monitors/:id/checks` | 最近检查明细 |
+| `GET` | `/api/hit?id=&k=` | **cron-job.org 回调**，验签后抓取并落库 |
+| `POST` | `/api/cron/sync` | 拉远端 job 列表核对一致性 |
+| `GET` | `/api/health` | 存活探针 |
 
-## 已知限制
+`/api/hit` 永远返回 200（抓取失败也返回 200，用 `ok:false` 表达）—— cron-job.org 连续失败会自动停用 job，告警交给本站更可控。
 
-1. **自签证书 / 非法证书的站点抓不了**——Workers 不允许关闭 TLS 校验。
-2. **被 Cloudflare 反爬保护的站点可能返回 403**——Worker 出口 IP 是 CF 自己的网段，更容易被判成机器人。
-3. 日志保留 72 小时（每 6 小时清理一次）。
-4. `waitUntil` 响应后最多再跑 30 秒，单次 tick 有 25 秒软截止，超出的 URL 记 `SKIPPED` 顺延。
-5. 请只对自己拥有或获授权的站点使用。cron-job.org 的 ToS 也明确要求这一点。
+---
 
-## 来源
+## 本地开发
 
-- 上游：`eooce/Auto-access-system`（MIT），`public/` 静态资源直接复用。
-- 本仓库只重写服务端（`src/index.js`）与调度/存储层。
+```bash
+cp .dev.vars.example .dev.vars     # 填密码和 SESSION_SECRET
+npx wrangler dev
+```
+
+不配 `CRONJOB_API_KEY` 也能跑，只是新建监控时会提示「未调度」，你可以手动 `curl '/api/hit?id=1&k=...'` 触发检查。
+
+## 测试
+
+```bash
+npm test          # 29 项：cron 解析/回写/描述、请求体、状态码匹配
+npm run test:e2e  # 29 项：真 workerd + 真 D1 + 假 cron-job.org + 假靶站
+```
+
+端到端测试会起一个假的 cron-job.org（记录收到的每个请求）和假靶站，验证：登录鉴权、建 job 的请求体、`/api/hit` 抓取与落库、在线率计算（含 2/3 = 66.67%）、关键字匹配、编辑/暂停/删除是否同步到远端。
+
+---
+
+## 数据
+
+`monitors` 监控项（含 `job_id` 对应 cron-job.org 的任务）、`checks` 每次检查一行、`config` 登录锁定计数等杂项。
+
+清理：`DELETE FROM checks WHERE ts < now - 90天`，每天 04:00 UTC 由 Cron Trigger 执行。
+
+---
+
+## 从 1.x 升级
+
+1.x 是「自动访问器」（`urls` / `logs` 两张表、CF Cron 每分钟 tick）。2.x 换成了监控语义，表结构全新：
+
+```bash
+npx wrangler d1 execute cron --remote --file=schema.sql   # 建新表
+npx wrangler deploy
+```
+
+旧表不会被自动删除，也不再被读写。确认不需要旧数据后可以手动清掉：
+
+```sql
+DROP TABLE IF EXISTS urls;
+DROP TABLE IF EXISTS logs;
+```
+
+`TICK_TOKEN`、`MAX_VISITS_PER_TICK` 这些配置项已经废弃，可以删。
+
+## 常见问题
+
+**deploy 之后多出一个新 Worker？**
+`wrangler.toml` 的 `name` 必须和线上已有的名字一致，否则 deploy 会新建。
+
+**`no such table: monitors`？**
+旧版本部署过、表结构还是老的。跑一次 `npx wrangler d1 execute cron --remote --file=schema.sql`，或者随便访问一次首页让自动建表跑起来。
+
+**建了监控但一直「待检查」？**
+cron-job.org 还没到点，或者 `CRONJOB_API_KEY` 没设（新建时会提示「未调度」）。点「同步检查」看远端有没有这个 job。
+
+**cron-job.org 上的任务被自动停用了？**
+它对连续失败的 job 会自动禁用。检查 Worker 是否可访问（`/api/health`），恢复后重新启用 job 即可。
+
+---
+
+## 安全
+
+- 密码用常数时间比较，连续 5 次失败锁 5 分钟
+- 会话是 HMAC 签名的无状态 cookie（7 天），没有服务端 session 表
+- `/api/hit` 用 HMAC 派生的一次性 key，未签名请求一律 403
+- 目标站 URL 不出现在 cron-job.org 的任务里
+- 建议部署后把 `wrangler.toml` 从 git 里移除（`git rm --cached wrangler.toml`），它含你的 `database_id`

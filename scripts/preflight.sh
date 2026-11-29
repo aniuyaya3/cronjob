@@ -26,7 +26,7 @@ echo "== 你的配置（读自 wrangler.toml）=="
 printf '  Worker 名  : %s\n' "${NAME:-<未设置>}"
 printf '  D1 库名    : %s\n' "${DBNAME:-<未设置>}"
 printf '  D1 ID      : %s\n' "${DBID:-<未设置>}"
-printf '  cron 触发  : %s\n' "$([ "$CRONS" -gt 0 ] && echo '已配置(每分钟)' || echo '未配置，仅靠外部 tick')"
+printf '  cron 触发  : %s\n' "$([ "$CRONS" -gt 0 ] && echo '已配置（每天清理过期记录）' || echo '未配置，记录不会自动清理')"
 echo
 
 echo "== 检查 =="
@@ -62,7 +62,7 @@ if [ -x ./node_modules/.bin/wrangler ]; then WR=./node_modules/.bin/wrangler; el
 SECRETS=$(CI=true timeout 20 $WR secret list --name "${NAME:-}" 2>/dev/null)
 if echo "$SECRETS" | grep -q '"name"'; then
   echo "$SECRETS" | grep -o '"name": *"[^"]*"' | sed 's/"name": *//; s/"//g' | sed 's/^/  /'
-  warn "ADMIN_PASSWORD / SESSION_SECRET 必须在上面的列表里，否则登录会 500"
+  warn "ADMIN_PASSWORD / SESSION_SECRET / CRONJOB_API_KEY 必须在上面列表里，否则登录 500 或无法建任务"
 else
   warn "查不到（未登录或该 Worker 还不存在），跳过"
 fi

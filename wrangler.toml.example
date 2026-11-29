@@ -2,14 +2,11 @@
 # 这是模板，不是你的配置。
 #
 # 用法：cp wrangler.toml.example wrangler.toml
-# 然后只改下面标了 REPLACE_ME 的三处，其余可以保持原样。
-#
-# 从今往后这个仓库的更新不会碰 wrangler.toml —— 它是你的文件。
+# 然后只改标了 REPLACE_ME 的地方。
 # ============================================================
 
-# Worker 名字：想叫什么就叫什么（小写字母/数字/短横线）。
-# 注意：这个名字决定 deploy 时更新哪一个 Worker，
-# 如果和线上已有的不一致，会新建一个而不是更新。
+# Worker 名字：决定 deploy 时更新哪一个 Worker。
+# 和线上已有名字不一致会新建一个，而不是更新。
 name = "REPLACE_ME"
 
 main = "src/index.js"
@@ -20,29 +17,24 @@ workers_dev = true
 directory = "./public"
 binding = "ASSETS"
 
-# D1 数据库。库名、ID 都用你自己的，随便叫什么都行。
-# 先 `npx wrangler d1 list` 看现有库，或 `npx wrangler d1 create 你想起的名字` 新建。
+# D1 数据库：npx wrangler d1 list 看现有的，或 npx wrangler d1 create 你想起的名字
 [[d1_databases]]
 binding = "DB"
 database_name = "REPLACE_ME"
 database_id = "REPLACE_ME_UUID"
 
-# 调度：每分钟触发一次，具体哪些 URL 到期由 Worker 自己算。
-# 只用 cron-job.org 的话可以整段删掉。
+# 只用来每天清理过期检查记录，真正的调度在 cron-job.org
 [triggers]
-crons = ["* * * * *"]
+crons = ["0 4 * * *"]
 
 [vars]
-# 登录用户名，随意改
 ADMIN_USERNAME = "admin"
-# 单次 tick 最多抓多少个 URL（免费版 subrequest 上限 50，别超过 45）
-MAX_VISITS_PER_TICK = "40"
 
 # ------------------------------------------------------------
-# 以下敏感项用 `npx wrangler secret put <NAME>` 设置，
-# 存在 Cloudflare 上，不写进文件，也不会被仓库更新影响：
-#   ADMIN_PASSWORD   登录密码（必填）
-#   SESSION_SECRET   会话签名密钥（必填，openssl rand -hex 32）
-#   TICK_TOKEN       外部调用 /api/tick 的口令（可选）
+# 敏感项用 npx wrangler secret put <NAME> 设置，不写进文件：
+#   ADMIN_PASSWORD    登录密码（必填）
+#   SESSION_SECRET    签名密钥（必填，openssl rand -hex 32）
+#   CRONJOB_API_KEY   cron-job.org API key（必填，否则无法自动建任务）
 #   TG_CHAT_ID / TG_BOT_TOKEN   Telegram 告警（可选）
+#   CRON_API_BASE     代理 cron-job.org 时用（可选）
 # ------------------------------------------------------------

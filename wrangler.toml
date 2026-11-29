@@ -3,29 +3,28 @@ main = "src/index.js"
 compatibility_date = "2025-08-01"
 workers_dev = true
 
-# 前端静态文件（原 public/ 直接复用，无需改一行）
+# 前端静态文件
 [assets]
 directory = "./public"
 binding = "ASSETS"
 
-# D1 数据库：先 `npx wrangler d1 create auto-access`，把返回的 database_id 填到这里
+# D1 数据库：npx wrangler d1 create cron → 把 database_id 填这里
 [[d1_databases]]
 binding = "DB"
 database_name = "cron"
 database_id = "f68f64f6-cbd5-415d-adae-e91fce86cbfe"
 
-# 主力调度：每分钟触发一次，由 Worker 内部判断哪些 URL 到期
+# 只用于每天清理 90 天前的检查记录；真正的调度在 cron-job.org
 [triggers]
-crons = ["* * * * *"]
+crons = ["0 4 * * *"]
 
 [vars]
 ADMIN_USERNAME = "admin"
-# 单次 tick 最多抓多少个 URL（免费版 subrequest 上限 50，别超过 45）
-MAX_VISITS_PER_TICK = "40"
 
-# 以下敏感项请用 `npx wrangler secret put <NAME>` 设置，不要写在这里：
-#   ADMIN_PASSWORD   登录密码
-#   SESSION_SECRET   会话签名密钥（随便一串 32+ 字符随机串）
-#   TICK_TOKEN       /api/tick 的调用令牌（cron-job.org 用）
+# 以下敏感项用 npx wrangler secret put <NAME> 设置：
+#   ADMIN_PASSWORD     登录密码
+#   SESSION_SECRET     会话 + hit key 签名密钥（openssl rand -hex 32）
+#   CRONJOB_API_KEY    cron-job.org 控制台 → Settings → API key
 # 可选：
-#   TG_CHAT_ID / TG_BOT_TOKEN    Telegram 默认配置（也可以之后在 UI 里填）
+#   TG_CHAT_ID / TG_BOT_TOKEN   Telegram 告警
+#   CRON_API_BASE               自建/代理 cron-job.org 时用

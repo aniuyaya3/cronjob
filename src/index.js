@@ -1,17 +1,18 @@
 /**
- * Auto-access-system —— Cloudflare Workers 版
+ * Auto-access / Uptime 监控 —— Cloudflare Workers 版
  *
- * 原项目 (eooce/Auto-access-system) 是 Express + node-cron + 本地 JSON 文件，
- * 这里改写为：Hono 路由 + D1 存储 + Cron Triggers / 外部 tick 触发。
- *
- * 调度模型：
- *   - CF Cron Trigger（每分钟）和/或 cron-job.org 调用 GET /api/tick
- *   - tick 只做「查到期 + 原子抢占」，秒回 200
- *   - 真正的抓取放在 ctx.waitUntil() 里跑（响应后最多 30 秒）
+ * 调度：cron-job.org REST API（每任务独立 cron，时间自定义）
+ * 检查：cron-job.org 定时请求本站 /api/hit，Worker 去抓目标站并记录
+ * 展示：uptime-kuma 风格状态页（心跳条 / uptime% / 响应时间）
  */
 
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+
+import { buildSchedule, stringifyCron, describeCron, CronError } from './schedule.js';
+import { createClient, buildJobPayload, hasCronApi, CronApiError } from './cronapi.js';
+import { runCheck, recordCheck } from './check.js';
+import { loadStats, cleanupChecks } from './stats.js';
 
 const app = new Hono();
 
@@ -19,86 +20,20 @@ const app = new Hono();
  * 常量
  * ------------------------------------------------------------------ */
 
-const HK_OFFSET_MS = 8 * 60 * 60 * 1000; // Asia/Hong_Kong = UTC+8，无夏令时
-
-const MODE_LABELS = {
-  '24h_2m': '24小时访问(每2分钟)',
-  '24h_5m': '24小时访问(每5分钟)',
-  '24h_10m': '24小时访问(每10分钟)',
-  '24h_30m': '24小时访问(每30分钟)',
-  '24h_1h': '24小时访问(每1小时)',
-  scheduled: '定时访问(每2分钟,1:00-6:00暂停)',
-};
-
-const INTERVAL_MS = {
-  '24h_2m': 2 * 60 * 1000,
-  '24h_5m': 5 * 60 * 1000,
-  '24h_10m': 10 * 60 * 1000,
-  '24h_30m': 30 * 60 * 1000,
-  '24h_1h': 60 * 60 * 1000,
-  scheduled: 2 * 60 * 1000,
-};
-
-const VALID_TYPES = new Set(Object.keys(MODE_LABELS));
-const VALID_TYPES_ALIAS = new Set([...VALID_TYPES, '24h']); // 兼容旧数据里的 '24h'
-
-const VISIT_TIMEOUT_MS = 8000;      // 单次抓取超时
-const CONCURRENCY = 20;             // 并发数
-const MAX_VISITS_PER_TICK = 40;     // 单次 tick 抓取上限（subrequest 50 保护）
-const ALERT_COOLDOWN_MS = 10 * 60 * 1000; // 同一 URL 告警冷却
-const LOG_RETENTION_MS = 72 * 60 * 60 * 1000;
-const TICK_MIN_GAP_MS = 20 * 1000;  // 双触发去重
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
 const MAX_LOGIN_FAILS = 5;
 const LOGIN_LOCK_MS = 5 * 60 * 1000;
-
-const USER_AGENTS = [
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.8059.39 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.8059.40 Safari/537.36',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.8059.39 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36 Edg/154.0.4258.62',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:157.0) Gecko/20100101 Firefox/157.0',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:157.0) Gecko/20100101 Firefox/157.0',
-  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Safari/605.1.15',
-  'Mozilla/5.0 (iPad; CPU OS 26_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.6 Mobile/15E148 Safari/604.1',
-];
-
-const VISIT_HEADERS = {
-  Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
-  'Accept-Language': 'en-US,en;q=0.5',
-  'Upgrade-Insecure-Requests': '1',
-  'Cache-Control': 'max-age=0',
-};
-
-/* ------------------------------------------------------------------ *
- * 小工具
- * ------------------------------------------------------------------ */
+const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+const DEFAULT_TZ = 'Asia/Shanghai';
 
 const encoder = new TextEncoder();
 
-function hkDate(ts = Date.now()) {
-  return new Date(ts + HK_OFFSET_MS);
-}
+/* ------------------------------------------------------------------ *
+ * 基础工具
+ * ------------------------------------------------------------------ */
 
 function hkString(ts = Date.now()) {
-  // 'YYYY-MM-DD HH:mm:ss'，前端直接展示
-  return hkDate(ts).toISOString().slice(0, 19).replace('T', ' ');
-}
-
-function hkHour(ts = Date.now()) {
-  return hkDate(ts).getUTCHours();
-}
-
-function normalizeType(type) {
-  return type === '24h' ? '24h_2m' : type;
-}
-
-function is24hType(type) {
-  return type === '24h' || type.startsWith('24h_');
-}
-
-function getModeLabel(type) {
-  return MODE_LABELS[type] || type;
+  return new Date(ts + 8 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
 }
 
 function b64urlEncode(bytes) {
@@ -107,7 +42,6 @@ function b64urlEncode(bytes) {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-/** 常数时间字符串比较（先各自哈希，避免长度泄露） */
 async function safeEqual(a, b) {
   const [ha, hb] = await Promise.all([
     crypto.subtle.digest('SHA-256', encoder.encode(String(a ?? ''))),
@@ -121,19 +55,21 @@ async function safeEqual(a, b) {
 }
 
 async function hmacSign(secret, message) {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
+  const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, [
+    'sign',
+  ]);
   const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(message));
   return b64urlEncode(new Uint8Array(sig));
 }
 
 function sessionSecret(env) {
   return env.SESSION_SECRET || 'insecure-dev-secret-change-me';
+}
+
+/** 每个监控项一个不可猜测的 hit key，不需要存库，轮换 SESSION_SECRET 即全部失效 */
+async function hitKeyFor(env, id) {
+  const full = await hmacSign(sessionSecret(env), `hit.${id}`);
+  return full.slice(0, 24);
 }
 
 async function makeSessionToken(env) {
@@ -146,16 +82,14 @@ async function verifySessionToken(env, raw) {
   if (!raw || typeof raw !== 'string') return false;
   const idx = raw.lastIndexOf('.');
   if (idx <= 0) return false;
-  const expStr = raw.slice(0, idx);
-  const sig = raw.slice(idx + 1);
-  const exp = Number(expStr);
+  const exp = Number(raw.slice(0, idx));
   if (!Number.isFinite(exp) || exp < Date.now()) return false;
   const expect = await hmacSign(sessionSecret(env), `session.${exp}`);
-  return safeEqual(sig, expect);
+  return safeEqual(raw.slice(idx + 1), expect);
 }
 
 /* ------------------------------------------------------------------ *
- * config 表读写
+ * config 表
  * ------------------------------------------------------------------ */
 
 async function cfgGet(env, key, def = null) {
@@ -176,9 +110,71 @@ async function cfgSet(env, key, value) {
     .run();
 }
 
-async function cfgDel(env, key) {
-  await env.DB.prepare('DELETE FROM config WHERE key = ?').bind(key).run();
+/* ------------------------------------------------------------------ *
+ * 自动建表
+ * ------------------------------------------------------------------ */
+
+let schemaReady = null;
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS monitors (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    name          TEXT    NOT NULL,
+    url           TEXT    NOT NULL,
+    method        TEXT    NOT NULL DEFAULT 'GET',
+    cron          TEXT    NOT NULL DEFAULT '*/5 * * * *',
+    timezone      TEXT    NOT NULL DEFAULT 'Asia/Shanghai',
+    schedule_json TEXT    NOT NULL DEFAULT '{}',
+    timeout       INTEGER NOT NULL DEFAULT 15,
+    expect_status TEXT    NOT NULL DEFAULT '2xx',
+    keyword       TEXT,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    alert         INTEGER NOT NULL DEFAULT 1,
+    job_id        INTEGER,
+    last_ts       INTEGER NOT NULL DEFAULT 0,
+    last_ok       INTEGER,
+    last_status   INTEGER,
+    last_duration INTEGER,
+    last_error    TEXT,
+    last_alert    INTEGER NOT NULL DEFAULT 0,
+    created_at    INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_monitors_enabled ON monitors(enabled)`,
+  `CREATE TABLE IF NOT EXISTS checks (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    monitor_id INTEGER NOT NULL,
+    ts         INTEGER NOT NULL,
+    ok         INTEGER NOT NULL,
+    status     INTEGER,
+    duration   INTEGER,
+    error      TEXT,
+    source     TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_checks_mid_ts ON checks(monitor_id, ts DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_checks_ts ON checks(ts DESC)`,
+  `CREATE TABLE IF NOT EXISTS config (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+];
+
+async function ensureSchema(env) {
+  if (!env.DB) return;
+  if (!schemaReady) {
+    schemaReady = env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)))
+      .then(() => true)
+      .catch((e) => {
+        schemaReady = null;
+        console.error('ensureSchema failed', e?.message);
+        throw e;
+      });
+  }
+  return schemaReady;
 }
+
+/* ------------------------------------------------------------------ *
+ * Telegram
+ * ------------------------------------------------------------------ */
 
 async function telegramConfig(env) {
   const chatId = (await cfgGet(env, 'tg_chat_id', '')) || env.TG_CHAT_ID || '';
@@ -198,294 +194,25 @@ async function sendTelegram(env, text) {
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) {
-      const body = await res.text();
-      console.error('telegram failed', res.status, body.slice(0, 200));
+      console.error('telegram failed', res.status, (await res.text()).slice(0, 200));
       return { sent: false, reason: `http ${res.status}` };
     }
     return { sent: true };
   } catch (e) {
-    console.error('telegram error', e?.message);
     return { sent: false, reason: String(e?.message || e) };
   }
 }
 
 /* ------------------------------------------------------------------ *
- * 自动建表（幂等）
- *
- * 忘了跑 `wrangler d1 execute --remote --file=schema.sql` 时，
- * Worker 第一次被请求就自己把表建好，避免 no such table 直接 500。
- * 每个 isolate 只执行一次。
- * ------------------------------------------------------------------ */
-
-let schemaReady = null;
-
-const SCHEMA_STATEMENTS = [
-  `CREATE TABLE IF NOT EXISTS urls (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    url        TEXT    NOT NULL,
-    name       TEXT    NOT NULL,
-    type       TEXT    NOT NULL DEFAULT '24h_2m',
-    active     INTEGER NOT NULL DEFAULT 1,
-    last_run   INTEGER NOT NULL DEFAULT 0,
-    next_run   INTEGER NOT NULL DEFAULT 0,
-    last_alert INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL DEFAULT 0
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_urls_active ON urls(active, type)`,
-  `CREATE INDEX IF NOT EXISTS idx_urls_next ON urls(active, next_run)`,
-  `CREATE TABLE IF NOT EXISTS logs (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    url       TEXT    NOT NULL,
-    status    TEXT,
-    type      TEXT,
-    ts        INTEGER NOT NULL,
-    timestamp TEXT    NOT NULL,
-    error     TEXT
-  )`,
-  `CREATE INDEX IF NOT EXISTS idx_logs_ts ON logs(ts DESC)`,
-  `CREATE TABLE IF NOT EXISTS config (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-  )`,
-];
-
-async function ensureSchema(env) {
-  if (!env.DB) return;
-  if (!schemaReady) {
-    schemaReady = env.DB.batch(SCHEMA_STATEMENTS.map((sql) => env.DB.prepare(sql)))
-      .then(() => true)
-      .catch((e) => {
-        schemaReady = null; // 失败不缓存，下次请求重试
-        console.error('ensureSchema failed', e?.message);
-        throw e;
-      });
-  }
-  return schemaReady;
-}
-
-/* ------------------------------------------------------------------ *
- * 抓取
- * ------------------------------------------------------------------ */
-
-function classifyError(err) {
-  const name = err?.name || '';
-  const msg = String(err?.message || err || '');
-  if (name === 'TimeoutError' || /timed? ?out/i.test(msg)) return 'ETIMEDOUT';
-  if (/dns|resolve|getaddrinfo|ENOTFOUND/i.test(msg)) return 'ENOTFOUND';
-  if (/refused|ECONNREFUSED/i.test(msg)) return 'ECONNREFUSED';
-  if (/certificate|tls|ssl/i.test(msg)) return 'CERTERROR';
-  return 'ERROR';
-}
-
-async function visitOnce(env, row) {
-  const started = Date.now();
-  let status = 0;
-  let errorText = null;
-
-  try {
-    const res = await fetch(row.url, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        ...VISIT_HEADERS,
-        'User-Agent': USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)],
-      },
-      signal: AbortSignal.timeout(VISIT_TIMEOUT_MS),
-    });
-    status = res.status;
-    // 必须消费/取消 body，否则 Workers 会报 stalled response
-    if (res.body) {
-      try {
-        await res.body.cancel();
-      } catch {
-        /* ignore */
-      }
-    }
-  } catch (e) {
-    status = classifyError(e);
-    errorText = String(e?.message || e);
-  }
-
-  return {
-    id: row.id,
-    url: row.url,
-    type: row.type,
-    status,
-    error: errorText,
-    ts: started,
-    timestamp: hkString(started),
-    elapsed: Date.now() - started,
-    failed: errorText !== null || (typeof status === 'number' && status >= 400),
-  };
-}
-
-async function mapLimit(items, limit, fn) {
-  const out = new Array(items.length);
-  let cursor = 0;
-  const workers = new Array(Math.min(limit, items.length || 1)).fill(null).map(async () => {
-    while (true) {
-      const i = cursor++;
-      if (i >= items.length) return;
-      out[i] = await fn(items[i], i);
-    }
-  });
-  await Promise.all(workers);
-  return out;
-}
-
-/** 执行一批访问：写日志 + 失败告警 */
-async function executeVisits(env, rows) {
-  if (!rows.length) return [];
-
-  const deadline = Date.now() + 25 * 1000; // waitUntil 30s 上限内的安全边界
-
-  const results = await mapLimit(rows, CONCURRENCY, async (row) => {
-    if (Date.now() > deadline) {
-      return {
-        id: row.id,
-        url: row.url,
-        type: row.type,
-        status: 'SKIPPED',
-        error: 'tick 时间预算耗尽，顺延到下一次',
-        ts: Date.now(),
-        timestamp: hkString(),
-        failed: false,
-        skipped: true,
-      };
-    }
-    return visitOnce(env, row);
-  });
-
-  const logged = results.filter((r) => !r.skipped);
-
-  // 批量写日志
-  if (logged.length) {
-    const stmts = logged.map((r) =>
-      env.DB.prepare(
-        'INSERT INTO logs (url, status, type, ts, timestamp, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6)',
-      ).bind(r.url, String(r.status), r.type, r.ts, r.timestamp, r.error),
-    );
-    try {
-      await env.DB.batch(stmts);
-    } catch (e) {
-      console.error('写日志失败', e?.message);
-    }
-  }
-
-  // 失败告警（同一 URL 10 分钟冷却）
-  const failures = logged.filter((r) => r.failed);
-  if (failures.length) {
-    const now = Date.now();
-    for (const r of failures) {
-      if (!r.id) continue;
-      const row = rows.find((x) => x.id === r.id);
-      if (row && now - (row.last_alert || 0) < ALERT_COOLDOWN_MS) continue;
-      await env.DB.prepare('UPDATE urls SET last_alert = ? WHERE id = ?').bind(now, r.id).run();
-      await sendTelegram(
-        env,
-        `📣 <b>自动访问系统通知</b>\n\n` +
-          `🔗 <b>URL:</b> ${r.url}\n` +
-          `📊 <b>访问模式:</b> ${getModeLabel(r.type)}\n` +
-          `❌ <b>错误状态:</b> ${r.status}\n` +
-          `💬 <b>错误信息:</b> ${r.error || 'HTTP ' + r.status}\n` +
-          `⏰ <b>时间:</b> ${r.timestamp}`,
-      );
-    }
-  }
-
-  return results;
-}
-
-/* ------------------------------------------------------------------ *
- * 调度核心
- * ------------------------------------------------------------------ */
-
-/** 该类型此刻是否应该访问（scheduled 在 01:00-06:00 暂停） */
-function withinSchedule(type, ts) {
-  if (normalizeType(type) !== 'scheduled') return true;
-  const h = hkHour(ts);
-  return !(h >= 1 && h < 6);
-}
-
-/**
- * 找出到期 URL 并原子抢占（UPDATE ... WHERE last_run <= 阈值）。
- * 抢占成功的才返回，天然幂等：CF cron 和 cron-job.org 同时打也不会重复访问。
- */
-async function claimDue(env, now = Date.now()) {
-  // 只扫 next_run 已到期的行（走 idx_urls_next），不再每次全表扫
-  const { results } = await env.DB.prepare(
-    'SELECT id, url, name, type, active, last_run, next_run, last_alert FROM urls WHERE active = 1 AND next_run <= ?1 ORDER BY next_run',
-  )
-    .bind(now)
-    .all();
-
-  const due = [];
-  for (const row of results) {
-    const type = normalizeType(row.type);
-    // scheduled 模式 01:00-06:00 暂停：不抢占，直接把 next_run 推到 06:00
-    if (!withinSchedule(type, now)) {
-      const next = nextSixAm(now);
-      await env.DB.prepare('UPDATE urls SET next_run = ?1 WHERE id = ?2 AND next_run <= ?3')
-        .bind(next, row.id, now)
-        .run();
-      continue;
-    }
-    due.push({ ...row, type });
-  }
-
-  const limited = due.slice(0, Number(env.MAX_VISITS_PER_TICK || MAX_VISITS_PER_TICK));
-
-  const claimed = [];
-  if (limited.length) {
-    // 原子抢占：next_run <= now 才更新，CF cron 与 cron-job.org 同时打也不会重复访问
-    const stmts = limited.map((row) => {
-      const interval = INTERVAL_MS[row.type] ?? INTERVAL_MS['24h_2m'];
-      return env.DB.prepare(
-        'UPDATE urls SET last_run = ?1, next_run = ?2 WHERE id = ?3 AND next_run <= ?1',
-      ).bind(now, now + interval, row.id);
-    });
-    const res = await env.DB.batch(stmts);
-    res.forEach((r, i) => {
-      if ((r.meta?.changes ?? 0) > 0) claimed.push(limited[i]);
-    });
-  }
-
-  return claimed;
-}
-
-/** 下一个香港时间 06:00 的时间戳 */
-function nextSixAm(now) {
-  const d = hkDate(now);
-  const y = d.getUTCFullYear();
-  const m = d.getUTCMonth();
-  const day = d.getUTCDate();
-  let next = Date.UTC(y, m, day, 6, 0, 0) - HK_OFFSET_MS;
-  if (next <= now) next = Date.UTC(y, m, day + 1, 6, 0, 0) - HK_OFFSET_MS;
-  return next;
-}
-
-async function maybeCleanupLogs(env, now) {
-  const last = await cfgGet(env, 'last_cleanup', 0);
-  if (now - last < 6 * 60 * 60 * 1000) return;
-  await cfgSet(env, 'last_cleanup', now);
-  await env.DB.prepare('DELETE FROM logs WHERE ts < ?').bind(now - LOG_RETENTION_MS).run();
-}
-
-/* ------------------------------------------------------------------ *
- * 鉴权中间件
+ * 鉴权
  * ------------------------------------------------------------------ */
 
 async function requireAuth(c, next) {
-  const token = getCookie(c, 'aas_session');
-  if (!(await verifySessionToken(c.env, token))) {
+  if (!(await verifySessionToken(c.env, getCookie(c, 'aas_session')))) {
     return c.json({ error: '未授权访问' }, 401);
   }
   await next();
 }
-
-/* ------------------------------------------------------------------ *
- * 认证接口
- * ------------------------------------------------------------------ */
 
 app.post('/api/login', async (c) => {
   const body = await c.req.json().catch(() => ({}));
@@ -494,32 +221,26 @@ app.post('/api/login', async (c) => {
 
   const lock = (await cfgGet(c.env, 'login_lock', null)) || { fails: 0, until: 0 };
   if (lock.until > now) {
-    const wait = Math.ceil((lock.until - now) / 1000);
-    return c.json({ error: `尝试次数过多，请 ${wait} 秒后再试` }, 429);
+    return c.json({ error: `尝试次数过多，请 ${Math.ceil((lock.until - now) / 1000)} 秒后再试` }, 429);
   }
 
-  const expectedUser = c.env.ADMIN_USERNAME || 'admin';
   const expectedPass = c.env.ADMIN_PASSWORD || '';
+  if (!expectedPass) return c.json({ error: '服务端未设置 ADMIN_PASSWORD' }, 500);
 
-  if (!expectedPass) {
-    return c.json({ error: '服务端未设置 ADMIN_PASSWORD，请先配置 secret' }, 500);
-  }
-
-  const okUser = await safeEqual(username, expectedUser);
+  const okUser = await safeEqual(username, c.env.ADMIN_USERNAME || 'admin');
   const okPass = await safeEqual(password, expectedPass);
 
   if (okUser && okPass) {
     await cfgSet(c.env, 'login_lock', { fails: 0, until: 0 });
     const token = await makeSessionToken(c.env);
-    const isHttps = new URL(c.req.url).protocol === 'https:';
     setCookie(c, 'aas_session', token, {
       httpOnly: true,
-      secure: isHttps, // 本地 wrangler dev 走 http，生产走 https
+      secure: new URL(c.req.url).protocol === 'https:',
       sameSite: 'Lax',
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
     });
-    return c.json({ success: true, message: '登录成功' });
+    return c.json({ success: true });
   }
 
   const fails = (lock.fails || 0) + 1;
@@ -530,277 +251,450 @@ app.post('/api/login', async (c) => {
 
 app.post('/api/logout', async (c) => {
   deleteCookie(c, 'aas_session', { path: '/' });
-  return c.json({ success: true, message: '登出成功' });
+  return c.json({ success: true });
+});
+
+app.get('/api/session', async (c) => {
+  const authed = await verifySessionToken(c.env, getCookie(c, 'aas_session'));
+  return c.json({ authenticated: authed });
 });
 
 /* ------------------------------------------------------------------ *
- * URL 管理
+ * 监控项：读取
  * ------------------------------------------------------------------ */
 
-function toApiUrl(row) {
+function rowToMonitor(row, hitKey) {
+  let schedule = {};
+  try {
+    schedule = JSON.parse(row.schedule_json || '{}');
+  } catch {
+    /* ignore */
+  }
   return {
     id: row.id,
-    url: row.url,
     name: row.name,
-    type: normalizeType(row.type),
-    active: Boolean(row.active),
+    url: row.url,
+    method: row.method,
+    cron: row.cron,
+    cronText: describeCron(row.cron),
+    timezone: row.timezone,
+    schedule,
+    timeout: row.timeout,
+    expectStatus: row.expect_status,
+    keyword: row.keyword || '',
+    enabled: Boolean(row.enabled),
+    alert: Boolean(row.alert),
+    jobId: row.job_id ?? null,
+    hitKey,
+    last: row.last_ts
+      ? {
+          ts: row.last_ts,
+          ok: row.last_ok === null ? null : Boolean(row.last_ok),
+          status: row.last_status,
+          duration: row.last_duration,
+          error: row.last_error,
+        }
+      : null,
   };
 }
 
-function validateUrlInput({ url, name, type }) {
-  if (!url || !name || !type) return '缺少必要参数';
-  if (!VALID_TYPES_ALIAS.has(type)) return `未知的访问模式: ${type}`;
+app.get('/api/monitors', requireAuth, async (c) => {
+  const { results } = await c.env.DB.prepare('SELECT * FROM monitors ORDER BY id').all();
+  const ids = results.map((r) => r.id);
+  const stats = await loadStats(c.env.DB, ids);
+
+  const monitors = [];
+  for (const row of results) {
+    const hitKey = await hitKeyFor(c.env, row.id);
+    monitors.push({ ...rowToMonitor(row, hitKey), stats: stats[row.id] || null });
+  }
+  return c.json({ monitors, cronApi: hasCronApi(c.env), origin: new URL(c.req.url).origin });
+});
+
+app.get('/api/monitors/:id/checks', requireAuth, async (c) => {
+  const id = Number(c.req.param('id'));
+  const limit = Math.min(200, Math.max(1, Number(c.req.query('limit')) || 50));
+  const { results } = await c.env.DB.prepare(
+    'SELECT ts, ok, status, duration, error, source FROM checks WHERE monitor_id = ? ORDER BY ts DESC LIMIT ?',
+  )
+    .bind(id, limit)
+    .all();
+  return c.json({ checks: results.map((r) => ({ ...r, ok: Boolean(r.ok) })) });
+});
+
+/* ------------------------------------------------------------------ *
+ * 监控项：写入
+ * ------------------------------------------------------------------ */
+
+function validateInput(body) {
+  const name = String(body?.name || '').trim();
+  const url = String(body?.url || '').trim();
+  const cron = String(body?.cron || '').trim();
+
+  if (!name) return { error: '名称不能为空' };
+  if (name.length > 100) return { error: '名称太长（最多 100 字）' };
+
   let parsed;
   try {
     parsed = new URL(url);
   } catch {
-    return 'URL 格式不正确';
+    return { error: 'URL 格式不正确' };
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '仅支持 http/https';
-  return null;
-}
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { error: '只支持 http/https' };
 
-app.get('/api/urls', requireAuth, async (c) => {
-  const { results } = await c.env.DB.prepare(
-    'SELECT id, url, name, type, active FROM urls ORDER BY id',
-  ).all();
-  const list = results.map(toApiUrl);
-  return c.json({
-    urls: list.filter((u) => is24hType(u.type)),
-    scheduledUrls: list.filter((u) => u.type === 'scheduled'),
-  });
-});
-
-app.post('/api/urls', requireAuth, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const { url, name, type } = body || {};
-  const err = validateUrlInput({ url, name, type });
-  if (err) return c.json({ error: err }, 400);
-
-  const now = Date.now();
-  const res = await c.env.DB.prepare(
-    'INSERT INTO urls (url, name, type, active, last_run, next_run, last_alert, created_at) VALUES (?1, ?2, ?3, 1, 0, 0, 0, ?4)',
-  )
-    .bind(url, name, normalizeType(type), now)
-    .run();
-
-  const id = res.meta?.last_row_id;
-  return c.json({ success: true, url: { id, url, name, type: normalizeType(type), active: true } });
-});
-
-app.post('/api/urls/batch', requireAuth, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const list = body?.urls;
-  if (!Array.isArray(list) || list.length === 0) {
-    return c.json({ error: '缺少有效的URL数据' }, 400);
-  }
-  if (list.length > 200) {
-    return c.json({ error: '单次最多添加 200 个 URL' }, 400);
-  }
-
-  const now = Date.now();
-  const errors = [];
-  const valid = [];
-  for (const item of list) {
-    const { url, name, type, active = true } = item || {};
-    const err = validateUrlInput({ url, name, type });
-    if (err) {
-      errors.push(`URL数据不完整(${err}): ${JSON.stringify(item)}`);
-      continue;
-    }
-    valid.push({ url, name, type: normalizeType(type), active: active ? 1 : 0 });
-  }
-
-  if (!valid.length) {
-    return c.json({ error: '部分URL添加失败', errors, added: [] }, 400);
-  }
-
-  const stmts = valid.map((v) =>
-    c.env.DB.prepare(
-      'INSERT INTO urls (url, name, type, active, last_run, next_run, last_alert, created_at) VALUES (?1, ?2, ?3, ?4, 0, 0, 0, ?5)',
-    ).bind(v.url, v.name, v.type, v.active, now),
-  );
-  const res = await c.env.DB.batch(stmts);
-  const added = valid.map((v, i) => ({ id: res[i]?.meta?.last_row_id, ...v, active: Boolean(v.active) }));
-
-  if (errors.length) {
-    return c.json({ error: '部分URL添加失败', errors, added }, 400);
-  }
-  return c.json({ success: true, message: `成功批量添加 ${added.length} 个URL`, urls: added });
-});
-
-app.delete('/api/urls/:id', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
-  if (!Number.isFinite(id)) return c.json({ error: 'URL不存在' }, 404);
-  const res = await c.env.DB.prepare('DELETE FROM urls WHERE id = ?').bind(id).run();
-  if ((res.meta?.changes ?? 0) === 0) return c.json({ error: 'URL不存在' }, 404);
-  return c.json({ success: true });
-});
-
-app.put('/api/urls/:id', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
-  const body = await c.req.json().catch(() => ({}));
-  if (typeof body?.active !== 'boolean') {
-    return c.json({ error: '缺少必要参数' }, 400);
-  }
-  const res = await c.env.DB.prepare('UPDATE urls SET active = ?1, next_run = CASE WHEN ?1 = 1 THEN 0 ELSE next_run END WHERE id = ?2')
-    .bind(body.active ? 1 : 0, id)
-    .run();
-  if ((res.meta?.changes ?? 0) === 0) return c.json({ error: 'URL不存在' }, 404);
-  const row = await c.env.DB.prepare('SELECT id, url, name, type, active FROM urls WHERE id = ?')
-    .bind(id)
-    .first();
-  return c.json({ success: true, url: toApiUrl(row) });
-});
-
-app.put('/api/urls/:id/edit', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
-  const body = await c.req.json().catch(() => ({}));
-  const { url, name, type } = body || {};
-  const err = validateUrlInput({ url, name, type });
-  if (err) return c.json({ error: err }, 400);
-
-  const res = await c.env.DB.prepare('UPDATE urls SET url = ?1, name = ?2, type = ?3, next_run = 0 WHERE id = ?4')
-    .bind(url, name, normalizeType(type), id)
-    .run();
-  if ((res.meta?.changes ?? 0) === 0) return c.json({ error: 'URL不存在' }, 404);
-  const row = await c.env.DB.prepare('SELECT id, url, name, type, active FROM urls WHERE id = ?')
-    .bind(id)
-    .first();
-  return c.json({ success: true, url: toApiUrl(row) });
-});
-
-/* ------------------------------------------------------------------ *
- * 日志
- * ------------------------------------------------------------------ */
-
-app.get('/api/logs', requireAuth, async (c) => {
-  const page = Math.max(1, Number(c.req.query('page')) || 1);
-  const limit = Math.min(200, Math.max(1, Number(c.req.query('limit')) || 50));
-  const offset = (page - 1) * limit;
-
-  const [rows, total] = await Promise.all([
-    c.env.DB.prepare(
-      'SELECT id, url, status, type, ts, timestamp, error FROM logs ORDER BY ts DESC, id DESC LIMIT ?1 OFFSET ?2',
-    )
-      .bind(limit, offset)
-      .all(),
-    c.env.DB.prepare('SELECT COUNT(*) AS n FROM logs').first(),
-  ]);
-
-  const logs = rows.results.map((r) => ({
-    id: r.id,
-    url: r.url,
-    status: /^\d+$/.test(String(r.status)) ? Number(r.status) : r.status,
-    type: r.type,
-    timestamp: r.timestamp,
-    error: r.error || null,
-  }));
-
-  return c.json({ logs, total: total?.n ?? 0, page, limit });
-});
-
-app.delete('/api/logs', requireAuth, async (c) => {
-  await c.env.DB.prepare('DELETE FROM logs').run();
-  return c.json({ success: true, message: '日志已清空' });
-});
-
-/* ------------------------------------------------------------------ *
- * Telegram 配置
- * ------------------------------------------------------------------ */
-
-app.get('/api/telegram/status', requireAuth, async (c) => {
-  const cfg = await telegramConfig(c.env);
-  return c.json({
-    enabled: cfg.configured,
-    pushEnabled: cfg.pushEnabled,
-    hasChatId: Boolean(cfg.chatId),
-    hasBotToken: Boolean(cfg.botToken),
-  });
-});
-
-app.post('/api/telegram/config', requireAuth, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const { chatId, botToken } = body || {};
-  if (!chatId || !botToken) {
-    return c.json({ error: 'Chat ID和Bot Token都必须提供' }, 400);
-  }
-
-  await cfgSet(c.env, 'tg_chat_id', String(chatId).trim());
-  await cfgSet(c.env, 'tg_bot_token', String(botToken).trim());
-
-  const result = await sendTelegram(
-    c.env,
-    `✅ <b>Telegram配置成功</b>\n\n🎯 这是一条测试消息，确认配置已生效\n⏰ 配置时间: ${hkString()}`,
-  );
-
-  if (!result.sent) {
-    return c.json({ error: '配置已保存，但测试消息发送失败: ' + (result.reason || 'unknown'), enabled: false }, 500);
-  }
-  return c.json({ success: true, message: 'Telegram配置已更新并发送测试消息', enabled: true });
-});
-
-app.post('/api/telegram/clear', requireAuth, async (c) => {
-  await cfgDel(c.env, 'tg_chat_id');
-  await cfgDel(c.env, 'tg_bot_token');
-  return c.json({ success: true, message: 'Telegram配置已清除', enabled: false });
-});
-
-app.post('/api/telegram/enable', requireAuth, async (c) => {
-  await cfgSet(c.env, 'tg_push_enabled', true);
-  return c.json({ success: true, message: 'Telegram推送已启用', pushEnabled: true });
-});
-
-app.post('/api/telegram/disable', requireAuth, async (c) => {
-  await cfgSet(c.env, 'tg_push_enabled', false);
-  return c.json({ success: true, message: 'Telegram推送已暂停', pushEnabled: false });
-});
-
-/* ------------------------------------------------------------------ *
- * tick（cron-job.org / 手动触发）
- * ------------------------------------------------------------------ */
-
-async function handleTick(c) {
-  const token = c.req.header('x-tick-token') || c.req.query('token') || '';
-  const expected = c.env.TICK_TOKEN;
-
-  // fail closed：没配 TICK_TOKEN 就拒绝
-  if (!expected || !(await safeEqual(token, expected))) {
-    return c.text('forbidden', 403);
-  }
-
-  const now = Date.now();
+  let built;
   try {
-    const last = (await cfgGet(c.env, 'last_tick', 0)) || 0;
-    if (now - last < TICK_MIN_GAP_MS) {
-      return c.json({ ok: true, skipped: 'too-soon', at: hkString(now) });
-    }
-    await cfgSet(c.env, 'last_tick', now);
-
-    const claimed = await claimDue(c.env, now);
-
-    // 真正抓取放到响应之后，保证 tick 秒回
-    c.executionCtx.waitUntil(
-      executeVisits(c.env, claimed).catch((e) => console.error('visits failed', e?.message)),
-    );
-    c.executionCtx.waitUntil(maybeCleanupLogs(c.env, now).catch(() => {}));
-
-    return c.json({ ok: true, due: claimed.length, at: hkString(now) });
+    built = buildSchedule(cron, body?.timezone || DEFAULT_TZ);
   } catch (e) {
-    // 关键：永远不要返回 5xx，否则 cron-job.org 连续失败 25 次会停用 job
-    console.error('tick error', e?.message, e?.stack);
-    return c.json({ ok: true, error: 'logged', at: hkString(now) });
+    if (e instanceof CronError) return { error: e.message };
+    throw e;
   }
+
+  return {
+    name,
+    url,
+    cron: built.cron,
+    timezone: body?.timezone || DEFAULT_TZ,
+    scheduleJson: JSON.stringify(built.schedule),
+    timeout: Math.min(60, Math.max(5, Number(body?.timeout) || 15)),
+    expectStatus: String(body?.expectStatus || '2xx').trim() || '2xx',
+    keyword: String(body?.keyword || '').trim() || null,
+    enabled: body?.enabled === false ? 0 : 1,
+    alert: body?.alert === false ? 0 : 1,
+  };
 }
 
-app.get('/api/tick', handleTick);
-app.post('/api/tick', handleTick);
+/** 把监控项 + 站点域名交给 cron-job.org，返回 jobId */
+async function pushJobToCron(env, monitor, origin) {
+  const client = createClient(env);
+  const payload = buildJobPayload({ ...monitor, hitKey: await hitKeyFor(env, monitor.id) }, origin);
+  const res = await client.createJob(payload);
+  return res.jobId;
+}
+
+app.post('/api/monitors', requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const v = validateInput(body);
+  if (v.error) return c.json({ error: v.error }, 400);
+
+  const now = Date.now();
+  const ins = await c.env.DB.prepare(
+    `INSERT INTO monitors (name, url, method, cron, timezone, schedule_json, timeout, expect_status, keyword,
+                           enabled, alert, job_id, last_ts, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 0, ?12)`,
+  )
+    .bind(
+      v.name,
+      v.url,
+      'GET',
+      v.cron,
+      v.timezone,
+      v.scheduleJson,
+      v.timeout,
+      v.expectStatus,
+      v.keyword,
+      v.enabled,
+      v.alert,
+      now,
+    )
+    .run();
+
+  const id = ins.meta?.last_row_id;
+  const origin = new URL(c.req.url).origin;
+  const monitor = {
+    id,
+    name: v.name,
+    url: v.url,
+    enabled: v.enabled,
+    timeout: v.timeout,
+    schedule: JSON.parse(v.scheduleJson),
+  };
+
+  let warning = null;
+  try {
+    const jobId = await pushJobToCron(c.env, monitor, origin);
+    await c.env.DB.prepare('UPDATE monitors SET job_id = ? WHERE id = ?').bind(jobId, id).run();
+    monitor.job_id = jobId;
+  } catch (e) {
+    warning = `监控已保存，但同步到 cron-job.org 失败：${e.message}`;
+  }
+
+  return c.json({ success: true, id, jobId: monitor.job_id ?? null, warning });
+});
+
+app.put('/api/monitors/:id', requireAuth, async (c) => {
+  const id = Number(c.req.param('id'));
+  const body = await c.req.json().catch(() => ({}));
+  const v = validateInput(body);
+  if (v.error) return c.json({ error: v.error }, 400);
+
+  const existing = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
+  if (!existing) return c.json({ error: '监控项不存在' }, 404);
+
+  await c.env.DB.prepare(
+    `UPDATE monitors
+        SET name = ?1, url = ?2, cron = ?3, timezone = ?4, schedule_json = ?5,
+            timeout = ?6, expect_status = ?7, keyword = ?8, enabled = ?9, alert = ?10
+      WHERE id = ?11`,
+  )
+    .bind(
+      v.name,
+      v.url,
+      v.cron,
+      v.timezone,
+      v.scheduleJson,
+      v.timeout,
+      v.expectStatus,
+      v.keyword,
+      v.enabled,
+      v.alert,
+      id,
+    )
+    .run();
+
+  const origin = new URL(c.req.url).origin;
+  const monitor = {
+    id,
+    name: v.name,
+    url: v.url,
+    enabled: v.enabled,
+    timeout: v.timeout,
+    schedule: JSON.parse(v.scheduleJson),
+  };
+
+  let warning = null;
+  let jobId = existing.job_id;
+  try {
+    if (jobId) {
+      await createClient(c.env).updateJob(jobId, buildJobPayload({ ...monitor, hitKey: await hitKeyFor(c.env, id) }, origin));
+    } else {
+      jobId = await pushJobToCron(c.env, monitor, origin);
+      await c.env.DB.prepare('UPDATE monitors SET job_id = ? WHERE id = ?').bind(jobId, id).run();
+    }
+  } catch (e) {
+    warning = `已保存，但同步到 cron-job.org 失败：${e.message}`;
+  }
+
+  return c.json({ success: true, jobId: jobId ?? null, warning });
+});
+
+app.post('/api/monitors/:id/toggle', requireAuth, async (c) => {
+  const id = Number(c.req.param('id'));
+  const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
+  if (!row) return c.json({ error: '监控项不存在' }, 404);
+
+  const next = row.enabled ? 0 : 1;
+  await c.env.DB.prepare('UPDATE monitors SET enabled = ? WHERE id = ?').bind(next, id).run();
+
+  let warning = null;
+  if (row.job_id) {
+    try {
+      await createClient(c.env).updateJob(row.job_id, { enabled: Boolean(next) });
+    } catch (e) {
+      warning = `本地已切换，但 cron-job.org 未同步：${e.message}`;
+    }
+  }
+  return c.json({ success: true, enabled: Boolean(next), warning });
+});
+
+app.delete('/api/monitors/:id', requireAuth, async (c) => {
+  const id = Number(c.req.param('id'));
+  const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
+  if (!row) return c.json({ error: '监控项不存在' }, 404);
+
+  let warning = null;
+  if (row.job_id) {
+    try {
+      await createClient(c.env).deleteJob(row.job_id);
+    } catch (e) {
+      if (e.status !== 404) warning = `本地已删除，但 cron-job.org 上删不掉：${e.message}`;
+    }
+  }
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM checks WHERE monitor_id = ?').bind(id),
+    c.env.DB.prepare('DELETE FROM monitors WHERE id = ?').bind(id),
+  ]);
+  return c.json({ success: true, warning });
+});
+
+app.post('/api/monitors/:id/test', requireAuth, async (c) => {
+  const id = Number(c.req.param('id'));
+  const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
+  if (!row) return c.json({ error: '监控项不存在' }, 404);
+
+  const monitor = {
+    id,
+    url: row.url,
+    method: row.method,
+    timeout: row.timeout,
+    expect_status: row.expect_status,
+    keyword: row.keyword,
+  };
+  const result = await runCheck(monitor);
+  await recordCheck(c.env, monitor, result, 'manual');
+  return c.json({ success: true, result });
+});
+
+/* ------------------------------------------------------------------ *
+ * cron-job.org 同步
+ * ------------------------------------------------------------------ */
+
+app.get('/api/cron/info', requireAuth, async (c) => {
+  return c.json({
+    configured: hasCronApi(c.env),
+    apiBase: c.env.CRON_API_BASE || 'https://api.cron-job.org',
+  });
+});
+
+/** 主动拉一次远端 job 列表，核对本地 job_id 是否还在（会消耗 1 次 API 配额） */
+app.post('/api/cron/sync', requireAuth, async (c) => {
+  let jobs;
+  try {
+    jobs = (await createClient(c.env).listJobs()).jobs || [];
+  } catch (e) {
+    return c.json({ error: e.message }, e.status === 401 || e.status === 403 ? 400 : 502);
+  }
+
+  const remote = new Map(jobs.map((j) => [j.jobId, j]));
+  const { results } = await c.env.DB.prepare('SELECT id, name, job_id, enabled FROM monitors').all();
+
+  const report = { total: results.length, remoteJobs: jobs.length, ok: 0, missing: [], disabled: [], orphan: [] };
+  const localIds = new Set();
+
+  for (const row of results) {
+    if (row.job_id && remote.has(row.job_id)) {
+      localIds.add(row.job_id);
+      const j = remote.get(row.job_id);
+      if (j.enabled && !row.enabled) report.disabled.push({ id: row.id, name: row.name, reason: '本地暂停，远端还在跑' });
+      if (!j.enabled && row.enabled) report.disabled.push({ id: row.id, name: row.name, reason: '远端暂停，本地是启用' });
+      if (j.enabled === Boolean(row.enabled)) report.ok += 1;
+    } else if (row.job_id) {
+      report.missing.push({ id: row.id, name: row.name, jobId: row.job_id });
+    }
+  }
+
+  for (const j of jobs) {
+    if (!localIds.has(j.jobId)) report.orphan.push({ jobId: j.jobId, title: j.title, url: j.url, enabled: j.enabled });
+  }
+
+  return c.json({ success: true, report });
+});
+
+/* ------------------------------------------------------------------ *
+ * 检查入口（cron-job.org 调用）
+ * ------------------------------------------------------------------ */
+
+app.get('/api/hit', async (c) => {
+  const id = Number(c.req.query('id'));
+  const key = c.req.query('k') || '';
+  if (!Number.isFinite(id) || id <= 0) return c.json({ ok: false, error: 'bad id' }, 400);
+
+  const expected = await hitKeyFor(c.env, id);
+  if (!(await safeEqual(key, expected))) return c.json({ ok: false, error: 'forbidden' }, 403);
+
+  const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
+  if (!row) return c.json({ ok: false, error: 'not found' }, 404);
+  if (!row.enabled) return c.json({ ok: true, skipped: 'disabled' });
+
+  const monitor = {
+    id,
+    url: row.url,
+    method: row.method,
+    timeout: row.timeout,
+    expect_status: row.expect_status,
+    keyword: row.keyword,
+  };
+
+  const result = await runCheck(monitor);
+  await recordCheck(c.env, monitor, result, 'cron-job.org');
+
+  // 状态变化告警：失败按冷却时间推，恢复立刻推
+  try {
+    const wasOk = row.last_ok === null ? null : Boolean(row.last_ok);
+    const now = Date.now();
+    if (!result.ok && row.alert) {
+      if (now - (row.last_alert || 0) >= ALERT_COOLDOWN_MS) {
+        await c.env.DB.prepare('UPDATE monitors SET last_alert = ? WHERE id = ?').bind(now, id).run();
+        await sendTelegram(
+          c.env,
+          `🔴 <b>监控异常</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
+            `❌ ${result.status ? `HTTP ${result.status}` : '无响应'}${result.error ? ` · ${escapeHtml(result.error)}` : ''}\n` +
+            `⏱ ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
+        );
+      }
+    } else if (result.ok && wasOk === false) {
+      await sendTelegram(
+        c.env,
+        `🟢 <b>已恢复</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
+          `✅ HTTP ${result.status} · ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
+      );
+    }
+  } catch (e) {
+    console.error('alert failed', e?.message);
+  }
+
+  // 永远返回 200：cron-job.org 连续失败会自动停用 job，告警交给本站
+  return c.json({ ok: result.ok, status: result.status, duration: result.duration });
+});
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]);
+}
+
+/* ------------------------------------------------------------------ *
+ * 状态页数据（公开，不含敏感字段）
+ * ------------------------------------------------------------------ */
+
+app.get('/api/status', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    'SELECT id, name, url, enabled, last_ts, last_ok, last_status, last_duration, last_error FROM monitors ORDER BY id',
+  ).all();
+  const stats = await loadStats(
+    c.env.DB,
+    results.map((r) => r.id),
+  );
+
+  const monitors = results.map((r) => {
+    const s = stats[r.id] || {};
+    return {
+      id: r.id,
+      name: r.name,
+      url: r.url,
+      enabled: Boolean(r.enabled),
+      last: r.last_ts
+        ? {
+            ts: r.last_ts,
+            ok: r.last_ok === null ? null : Boolean(r.last_ok),
+            status: r.last_status,
+            duration: r.last_duration,
+            error: r.last_error,
+          }
+        : null,
+      uptime: s.uptime || { h24: null, d7: null, d30: null },
+      avgMs: s.avgMs || { h24: null, d7: null, d30: null },
+      total: s.total || { h24: 0, d7: 0, d30: 0 },
+      heartbeat: s.heartbeat || [],
+    };
+  });
+
+  const up = monitors.filter((m) => m.enabled && m.last?.ok === true).length;
+  const down = monitors.filter((m) => m.enabled && m.last && m.last.ok === false).length;
+  const paused = monitors.filter((m) => !m.enabled).length;
+
+  return c.json({ monitors, summary: { up, down, paused, total: monitors.length }, now: Date.now() });
+});
 
 app.get('/api/health', (c) => c.json({ ok: true, at: hkString() }));
 
 /* ------------------------------------------------------------------ *
- * 静态资源兜底
+ * 静态资源
  * ------------------------------------------------------------------ */
+
+app.get('/status', (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = '/index.html';
+  return c.env.ASSETS.fetch(new Request(url.toString(), { headers: c.req.raw.headers }));
+});
 
 app.get('*', (c) => {
   if (c.env.ASSETS) return c.env.ASSETS.fetch(c.req.raw);
@@ -821,24 +715,8 @@ export default {
 
   async scheduled(controller, env, ctx) {
     await ensureSchema(env).catch(() => {});
-    const now = Date.now();
-    ctx.waitUntil(
-      (async () => {
-        const claimed = await claimDue(env, now);
-        if (claimed.length) await executeVisits(env, claimed);
-        await maybeCleanupLogs(env, now);
-      })().catch((e) => console.error('scheduled failed', e?.message)),
-    );
+    ctx.waitUntil(cleanupChecks(env.DB).catch((e) => console.error('cleanup failed', e?.message)));
   },
 };
 
-// 仅供本地单测使用（不影响 Worker 行为）
-export const __testing = {
-  withinSchedule,
-  nextSixAm,
-  normalizeType,
-  INTERVAL_MS,
-  MODE_LABELS,
-  hkString,
-  hkHour,
-};
+export const __testing = { describeCron, stringifyCron, buildSchedule, hkString };
