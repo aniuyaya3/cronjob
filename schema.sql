@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS monitors (
   keyword       TEXT,
   retry_count   INTEGER NOT NULL DEFAULT 0,
   retry_interval INTEGER NOT NULL DEFAULT 3,
+  sort_order    INTEGER NOT NULL DEFAULT 0,
   enabled       INTEGER NOT NULL DEFAULT 1,
   alert         INTEGER NOT NULL DEFAULT 1,
   trigger_mode  TEXT    NOT NULL DEFAULT 'cronjob',

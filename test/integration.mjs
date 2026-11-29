@@ -409,11 +409,11 @@ async function main() {
     assert.equal(down.last.ok, false);
     assert.equal(r.json.summary.up, 1);
     assert.equal(r.json.summary.down, 1);
-    assert.equal(up.heartbeat.length, 30);
-    const today = up.heartbeat[up.heartbeat.length - 1];
-    assert.equal(today.total, 1);
-    assert.equal(today.ok, 1);
-    assert.ok(today.avgMs >= 0);
+    // 心跳条 = 最近 N 次检查（一次一个灯），这里 id1 只命中过 1 次
+    assert.equal(up.heartbeat.length, 1);
+    const last = up.heartbeat[up.heartbeat.length - 1];
+    assert.equal(last.ok, true);
+    assert.ok(last.duration >= 0);
   });
 
   await t('检查明细可按时间倒序读取', async () => {
@@ -550,6 +550,79 @@ async function main() {
   await t('删除不存在的监控返回 404', async () => {
     const r = await call('/api/monitors/999999', { method: 'DELETE' });
     assert.equal(r.status, 404);
+  });
+
+  console.log('\n拖拽排序 + 批量删除');
+
+  const sortIds = [];
+
+  await t('新建 3 个 CF 监控，默认排在最后', async () => {
+    for (const n of ['A', 'B', 'C']) {
+      const r = await call('/api/monitors', {
+        method: 'POST',
+        body: { name: `排序-${n}`, url: `http://127.0.0.1:${TARGET_PORT}/ok`, cron: '*/5 * * * *', trigger: 'cf' },
+      });
+      assert.equal(r.status, 200, r.text);
+      sortIds.push(r.json.id);
+    }
+    const list = (await call('/api/monitors')).json.monitors;
+    const tail = list.slice(-3).map((m) => m.id);
+    assert.deepEqual(tail, sortIds);
+  });
+
+  let reorderedIds = [];
+
+  await t('reorder 反转顺序并持久化', async () => {
+    // reorder 要求提交完整列表，这里只把这 3 个在整体顺序里反转
+    const all = (await call('/api/monitors')).json.monitors.map((m) => m.id);
+    const start = all.indexOf(sortIds[0]);
+    assert.ok(start >= 0);
+    const rev = [...sortIds].reverse();
+    all.splice(start, 3, ...rev);
+    reorderedIds = all;
+
+    const r = await call('/api/monitors/reorder', { method: 'POST', body: { ids: all } });
+    assert.equal(r.status, 200, r.text);
+    const list = (await call('/api/monitors')).json.monitors;
+    assert.deepEqual(list.map((m) => m.id), all);
+  });
+
+  await t('状态页也按自定义顺序返回', async () => {
+    const r = await call('/api/status', { useCookie: false });
+    const ids = r.json.monitors.map((m) => m.id).filter((id) => sortIds.includes(id));
+    assert.deepEqual(ids, [...sortIds].reverse());
+    // 整体顺序里这 3 个的位置也和 /api/monitors 一致
+    assert.deepEqual(ids, reorderedIds.filter((id) => sortIds.includes(id)));
+  });
+
+  await t('reorder 拒绝不完整的顺序表', async () => {
+    const r1 = await call('/api/monitors/reorder', { method: 'POST', body: { ids: [sortIds[0]] } });
+    assert.equal(r1.status, 409);
+    const r2 = await call('/api/monitors/reorder', { method: 'POST', body: { ids: [] } });
+    assert.equal(r2.status, 400);
+    const r3 = await call('/api/monitors/reorder', { method: 'POST', body: { ids: [sortIds[0], sortIds[0]] } });
+    assert.equal(r3.status, 400);
+  });
+
+  await t('批量删除选中项（CF 项不碰远端）', async () => {
+    const before = (await call('/api/monitors')).json.monitors.length;
+    const r = await call('/api/monitors/batch-delete', {
+      method: 'POST',
+      body: { ids: sortIds.slice(0, 2) },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.deleted, 2);
+    assert.equal(r.json.warnings.length, 0);
+
+    const after = (await call('/api/monitors')).json.monitors;
+    assert.equal(after.length, before - 2);
+    assert.ok(!after.some((m) => sortIds.slice(0, 2).includes(m.id)));
+    assert.ok(after.some((m) => m.id === sortIds[2]));
+  });
+
+  await t('批量删除空 ids 返回 400', async () => {
+    const r = await call('/api/monitors/batch-delete', { method: 'POST', body: { ids: [] } });
+    assert.equal(r.status, 400);
   });
 
   console.log('\n1.x 数据迁移');

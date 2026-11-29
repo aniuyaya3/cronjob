@@ -142,6 +142,7 @@ const SCHEMA = [
     keyword       TEXT,
     retry_count   INTEGER NOT NULL DEFAULT 0,
     retry_interval INTEGER NOT NULL DEFAULT 3,
+    sort_order    INTEGER NOT NULL DEFAULT 0,
     enabled       INTEGER NOT NULL DEFAULT 1,
     alert         INTEGER NOT NULL DEFAULT 1,
     trigger_mode  TEXT    NOT NULL DEFAULT 'cronjob',
@@ -193,6 +194,9 @@ async function ensureSchema(env) {
       await ensureColumn(env, 'monitors', 'imported', 'imported INTEGER NOT NULL DEFAULT 0');
       await ensureColumn(env, 'monitors', 'retry_count', 'retry_count INTEGER NOT NULL DEFAULT 0');
       await ensureColumn(env, 'monitors', 'retry_interval', 'retry_interval INTEGER NOT NULL DEFAULT 3');
+      await ensureColumn(env, 'monitors', 'sort_order', 'sort_order INTEGER NOT NULL DEFAULT 0');
+      // 老数据按 id 初始化顺序；新插入的用 MAX+1，不会撞上 0
+      await env.DB.prepare('UPDATE monitors SET sort_order = id WHERE sort_order = 0').run();
       return true;
     })().catch((e) => {
       schemaReady = null;
@@ -350,7 +354,7 @@ function checkInputFromRow(row) {
 }
 
 app.get('/api/monitors', requireAuth, async (c) => {
-  const { results } = await c.env.DB.prepare('SELECT * FROM monitors ORDER BY id').all();
+  const { results } = await c.env.DB.prepare('SELECT * FROM monitors ORDER BY sort_order, id').all();
   const ids = results.map((r) => r.id);
   const stats = await loadStats(c.env.DB, ids);
 
@@ -425,8 +429,9 @@ async function insertMonitorRow(env, v) {
   const ins = await env.DB.prepare(
     `INSERT INTO monitors (name, url, method, cron, timezone, schedule_json, timeout, expect_status, keyword,
                            retry_count, retry_interval,
-                           enabled, alert, trigger_mode, job_id, last_ts, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 0, ?15)`,
+                           enabled, alert, trigger_mode, job_id, last_ts, created_at, sort_order)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 0, ?15,
+             (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM monitors))`,
   )
     .bind(
       v.name,
@@ -622,6 +627,71 @@ app.delete('/api/monitors/:id', requireAuth, async (c) => {
     c.env.DB.prepare('DELETE FROM monitors WHERE id = ?').bind(id),
   ]);
   return c.json({ success: true, warning, note });
+});
+
+/* ---------------- 拖拽排序 ---------------- */
+
+app.post('/api/monitors/reorder', requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const ids = Array.isArray(body?.ids)
+    ? body.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+    : [];
+
+  if (!ids.length) return c.json({ error: '缺少 ids' }, 400);
+  if (new Set(ids).size !== ids.length) return c.json({ error: 'ids 有重复项' }, 400);
+
+  const { results } = await c.env.DB.prepare('SELECT id FROM monitors').all();
+  const known = new Set((results || []).map((r) => r.id));
+  if (ids.length !== known.size || ids.some((id) => !known.has(id))) {
+    return c.json({ error: '顺序列表和现有监控对不上，请刷新后重试' }, 409);
+  }
+
+  await c.env.DB.batch(
+    ids.map((id, i) => c.env.DB.prepare('UPDATE monitors SET sort_order = ?1 WHERE id = ?2').bind(i + 1, id)),
+  );
+  return c.json({ success: true });
+});
+
+/* ---------------- 批量删除 ---------------- */
+
+app.post('/api/monitors/batch-delete', requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const ids = [
+    ...new Set(
+      Array.isArray(body?.ids) ? body.ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : [],
+    ),
+  ];
+
+  if (!ids.length) return c.json({ error: '缺少 ids' }, 400);
+  if (ids.length > 100) return c.json({ error: '一次最多删除 100 个' }, 400);
+
+  const placeholders = ids.map(() => '?').join(',');
+  const { results } = await c.env.DB.prepare(`SELECT * FROM monitors WHERE id IN (${placeholders})`)
+    .bind(...ids)
+    .all();
+  const rows = results || [];
+
+  const warnings = [];
+  const notes = [];
+  for (const row of rows) {
+    // 直连（纳管）的远端任务是用户自己的，只解除纳管
+    if (row.job_id && (row.trigger_mode || TRIGGER_CRONJOB) === TRIGGER_EXTERNAL) {
+      notes.push(`#${row.id} 已解除纳管，远端任务 #${row.job_id} 保留`);
+    } else if (row.job_id) {
+      try {
+        await createClient(c.env).deleteJob(row.job_id);
+      } catch (e) {
+        if (e.status !== 404) warnings.push(`#${row.id} 本地已删，但远端删不掉：${e.message}`);
+      }
+    }
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(`DELETE FROM checks WHERE monitor_id IN (${placeholders})`).bind(...ids),
+    c.env.DB.prepare(`DELETE FROM monitors WHERE id IN (${placeholders})`).bind(...ids),
+  ]);
+
+  return c.json({ success: true, deleted: rows.length, warnings, notes });
 });
 
 app.post('/api/monitors/:id/test', requireAuth, async (c) => {
@@ -1137,7 +1207,7 @@ app.get('/api/status', async (c) => {
   const { results } = await c.env.DB.prepare(
     // 外部托管的任务由 cron-job.org 直接检查目标站，本站没有数据，不上公开状态页
     `SELECT id, name, url, cron, enabled, last_ts, last_ok, last_status, last_duration, last_error
-       FROM monitors WHERE trigger_mode <> 'external' ORDER BY id`,
+       FROM monitors WHERE trigger_mode <> 'external' ORDER BY sort_order, id`,
   ).all();
   const stats = await loadStats(
     c.env.DB,

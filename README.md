@@ -77,6 +77,8 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 - 深色 / 浅色主题，跟随系统或手动切换（存 localStorage）
 - 期望状态码（`2xx` / `200` / `200-299` / `2xx,3xx`）、内容关键字校验、超时设置
 - **失败重试**：检查失败后按间隔重试，次数 0-5、间隔 1-30 秒，避免一次网络抖动就记故障（最终耗时和尝试次数都会记录）
+- **拖拽排序**：控制台里按住每行左侧的 ⠿ 手柄上下拖动即可调整顺序，松手自动保存；状态页也按这个顺序展示
+- **批量删除**：每行勾选后点「删除选中」，支持全选；一次最多 100 个，直连项只解除纳管
 - **三种触发方式**（列表徽章区分）：`cron-job.org 定时`（经 `/api/hit`，有统计）/ `CF 定时` / `直连 cron-job.org`（纳管，不改远端、无统计，不上公开状态页）
 - 故障推送 Telegram（10 分钟冷却），恢复时立刻再推一条
 - **Telegram 配置在设置页填**：Bot Token + Chat ID 存 D1，接口只回掩码；有「发送测试消息」按钮，配好当场验证
@@ -170,6 +172,8 @@ npx wrangler tail                # 看实时日志
 | `POST` | `/api/monitors/:id/toggle` | 暂停 / 启用 |
 | `POST` | `/api/monitors/:id/test` | 立即检查一次（来源记为 `manual`，会计入统计） |
 | `DELETE` | `/api/monitors/:id` | 删除（同时删远端 job 和历史；直连模式只解除纳管，不动远端任务） |
+| `POST` | `/api/monitors/reorder` | 保存拖拽顺序，body `{ids:[...]}` 必须是当前全部监控 id（顺序即展示顺序） |
+| `POST` | `/api/monitors/batch-delete` | 批量删除，body `{ids:[...]}`（最多 100 个；直连项只解除纳管） |
 | `GET` | `/api/monitors/:id/checks` | 最近检查明细 |
 | `GET` | `/api/hit?id=&k=` | **cron-job.org 回调**，验签后抓取并落库 |
 | `GET` | `/api/migrate/legacy` | 查看 1.x 旧数据待迁移数量 |
@@ -200,8 +204,8 @@ npx wrangler dev
 ## 测试
 
 ```bash
-npm test          # 29 项：cron 解析/回写/描述、请求体、状态码匹配
-npm run test:e2e  # 29 项：真 workerd + 真 D1 + 假 cron-job.org + 假靶站
+npm test          # 42 项：cron 解析/回写/描述、请求体、状态码匹配、重试与统计
+npm run test:e2e  # 56 项：真 workerd + 真 D1 + 假 cron-job.org + 假靶站
 ```
 
 端到端测试会起一个假的 cron-job.org（记录收到的每个请求）和假靶站，验证：登录鉴权、建 job 的请求体、`/api/hit` 抓取与落库、在线率计算（含 2/3 = 66.67%）、关键字匹配、编辑/暂停/删除是否同步到远端。
@@ -210,7 +214,7 @@ npm run test:e2e  # 29 项：真 workerd + 真 D1 + 假 cron-job.org + 假靶站
 
 ## 数据
 
-`monitors` 监控项（含 `job_id` 对应 cron-job.org 的任务）、`checks` 每次检查一行、`config` 登录锁定计数等杂项。
+`monitors` 监控项（含 `job_id` 对应 cron-job.org 的任务、`sort_order` 拖拽顺序）、`checks` 每次检查一行、`config` 登录锁定计数等杂项。
 
 清理：`DELETE FROM checks WHERE ts < now - 90天`，每天 04:00（Asia/Shanghai）由 Cron Trigger 执行。
 

@@ -377,8 +377,20 @@ async function renderAdmin() {
         </div>
       </div>
       <div id="syncResult"></div>
-      <div class="card panel"><div class="rows" id="rows"><div class="loading"><span class="spinner"></span>加载中…</div></div></div>
+      <div class="card panel">
+        <div class="bulkbar" id="bulkbar" hidden>
+          <label class="pickall"><input type="checkbox" id="pickAll"> 全选</label>
+          <span id="pickCount">已选 0 项</span>
+          <button class="btn sm danger" data-action="batchDelete" disabled>删除选中</button>
+        </div>
+        <div class="rows" id="rows"><div class="loading"><span class="spinner"></span>加载中…</div></div>
+      </div>
     </div>`;
+
+  const rowsEl = document.getElementById('rows');
+  bindSort(rowsEl);
+  // 全选框在 .bulkbar 里、行内勾选在 #rows 里，监听挂在共同父级上
+  document.querySelector('.card.panel').addEventListener('change', onPickChange);
 
   await loadAdmin();
 }
@@ -405,6 +417,7 @@ async function loadAdmin() {
   rows.innerHTML = list.length
     ? list.map((m) => adminRow(m)).join('')
     : `<div class="empty"><div class="big">${ICON.radar}</div>还没有监控项，点右上角「新增监控」开始</div>`;
+  updateBulk();
 }
 
 function adminRow(m) {
@@ -431,7 +444,9 @@ function adminRow(m) {
   const retryNote = m.retryCount ? ` · 失败重试 ${m.retryCount} 次 / ${m.retryInterval}s` : '';
   const toDirect = m.imported && m.trigger !== 'external' ? `<button class="btn sm" data-action="direct" data-id="${m.id}">改回直连</button>` : '';
 
-  return `<div class="row">
+  return `<div class="row" data-id="${m.id}">
+    <span class="grip" title="拖动调整顺序" aria-hidden="true">⠿</span>
+    <input type="checkbox" class="pick" data-id="${m.id}" aria-label="选择监控">
     <div class="row-main">
       <div class="row-title">${esc(m.name)} ${badge} ${missing}</div>
       <div class="row-sub">${esc(m.url)}</div>
@@ -451,6 +466,104 @@ function adminRow(m) {
       <button class="btn sm danger" data-action="delete" data-id="${m.id}">删除</button>
     </div>
   </div>`;
+}
+
+/* ---------------- 拖拽排序 ---------------- */
+
+let dragState = null;
+
+async function endDrag(e) {
+  if (!dragState) return;
+  if (e && e.pointerId !== undefined && e.pointerId !== dragState.pointerId) return;
+
+  const { row, container, startIds } = dragState;
+  dragState = null;
+  row.classList.remove('dragging');
+  document.body.classList.remove('sorting');
+
+  const ids = [...container.querySelectorAll('.row[data-id]')].map((r) => Number(r.dataset.id));
+  if (ids.join(',') === startIds.join(',')) return;
+
+  try {
+    await api('/api/monitors/reorder', { method: 'POST', body: { ids } });
+    toast('顺序已保存');
+    const pos = new Map(ids.map((id, i) => [id, i]));
+    adminData.monitors.sort((a, b) => (pos.get(a.id) ?? 0) - (pos.get(b.id) ?? 0));
+  } catch (err) {
+    toast('保存顺序失败：' + err.message, 'bad');
+    await loadAdmin();
+  }
+}
+
+// 拖出列表外松手也要收尾，所以 pointerup 挂在 document 上（模块级只挂一次）
+document.addEventListener('pointerup', endDrag);
+document.addEventListener('pointercancel', endDrag);
+
+function bindSort(container) {
+  container.addEventListener('pointerdown', (e) => {
+    const grip = e.target.closest('.grip');
+    if (!grip) return;
+    const row = grip.closest('.row[data-id]');
+    if (!row) return;
+    e.preventDefault();
+    dragState = {
+      row,
+      container,
+      pointerId: e.pointerId,
+      startIds: [...container.querySelectorAll('.row[data-id]')].map((r) => Number(r.dataset.id)),
+    };
+    row.classList.add('dragging');
+    document.body.classList.add('sorting');
+    try {
+      grip.setPointerCapture(e.pointerId);
+    } catch {}
+  });
+
+  container.addEventListener('pointermove', (e) => {
+    if (!dragState || e.pointerId !== dragState.pointerId) return;
+    const rows = [...container.querySelectorAll('.row[data-id]')];
+    const cur = rows.indexOf(dragState.row);
+    if (cur < 0) return;
+    for (let i = 0; i < rows.length; i++) {
+      if (i === cur) continue;
+      const r = rows[i].getBoundingClientRect();
+      if (e.clientY < r.top || e.clientY > r.bottom) continue;
+      if (i > cur) container.insertBefore(dragState.row, rows[i].nextSibling);
+      else container.insertBefore(dragState.row, rows[i]);
+      break;
+    }
+  });
+}
+
+/* ---------------- 批量选择 ---------------- */
+
+function updateBulk() {
+  const picks = [...document.querySelectorAll('.pick')];
+  const picked = picks.filter((x) => x.checked);
+  const bar = document.getElementById('bulkbar');
+  const cnt = document.getElementById('pickCount');
+  const btn = document.querySelector('[data-action=batchDelete]');
+  const allBox = document.getElementById('pickAll');
+
+  if (bar) bar.hidden = picks.length === 0;
+  if (cnt) cnt.textContent = `已选 ${picked.length} 项`;
+  if (btn) btn.disabled = picked.length === 0;
+  if (allBox) {
+    allBox.checked = picks.length > 0 && picked.length === picks.length;
+    allBox.indeterminate = picked.length > 0 && picked.length < picks.length;
+  }
+}
+
+function onPickChange(e) {
+  const t = e.target;
+  if (t.id === 'pickAll') {
+    document.querySelectorAll('.pick').forEach((x) => {
+      x.checked = t.checked;
+    });
+  } else if (!t.classList.contains('pick')) {
+    return;
+  }
+  updateBulk();
 }
 
 /* ---------------- 弹窗基础设施 ---------------- */
@@ -928,6 +1041,29 @@ document.addEventListener('click', async (e) => {
       const res = await api(`/api/monitors/${m.id}`, { method: 'DELETE' });
       if (res.warning) toast(res.warning, 'warn');
       toast(res.note || '已删除');
+      await loadAdmin();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+    }
+    return;
+  }
+
+  if (action === 'batchDelete') {
+    const ids = [...document.querySelectorAll('.pick:checked')].map((x) => Number(x.dataset.id));
+    if (!ids.length) return;
+    const picked = adminData.monitors.filter((m) => ids.includes(m.id));
+    const ext = picked.filter((m) => m.trigger === 'external').length;
+    const remote = picked.filter((m) => m.trigger !== 'external' && m.jobId).length;
+    const lines = [`确定删除选中的 ${ids.length} 个监控？`];
+    if (ext) lines.push(`其中 ${ext} 个是直连，只解除纳管，cron-job.org 上的任务保留。`);
+    if (remote) lines.push(`${remote} 个远端任务会被删掉（消耗 ${remote} 次 cron-job.org API 配额）。`);
+    lines.push('历史检查记录会一并清除。');
+    const ok = await confirmBox('批量删除', lines.join(''), '删除');
+    if (!ok) return;
+    try {
+      const res = await api('/api/monitors/batch-delete', { method: 'POST', body: { ids } });
+      if (res.warnings?.length) toast(res.warnings.join('；'), 'warn');
+      else toast(`已删除 ${res.deleted} 个监控`);
       await loadAdmin();
     } catch (ex) {
       toast(ex.message, 'bad');
