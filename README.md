@@ -69,11 +69,14 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 - 管理页（登录后）：增删改监控项、暂停/启用、立即测试、cron 表达式预设
 - **两种触发方式**：Cloudflare 内置定时 / cron-job.org 外部调度，逐项可选，列表上有徽章区分
 - **双向同步**：页面上删 = 远端删；远端删了 = 同步时标记「远端任务已消失」，一键重建。每天 03:00 还会自动核对一次
-- **导入外部任务**：cron-job.org 上已有的任务可以一键纳管，导入时自动把它改成经本站 `/api/hit` 检查
+- **纳管 cron-job.org 上已有的任务**，两种方式：
+  - **仅纳管**：只在本地登记，**远端任务一个字都不改**，cron-job.org 仍直接打目标站 —— 本站记录不到检查结果
+  - **接管并统计**：把远端 URL 改成经本站 `/api/hit`，这样才能统计；原地址存在监控项里，随时可「改回直连」还原
 - **状态页可隐藏目标域名**：设置里关掉后，公开页面只显示名称和状态，不暴露监控地址
 - 路径路由：`/` 状态页、`/login` 登录、`/admin` 控制台，状态页不再放登录按钮
 - 深色 / 浅色主题，跟随系统或手动切换（存 localStorage）
 - 期望状态码（`2xx` / `200` / `200-299` / `2xx,3xx`）、内容关键字校验、超时设置
+- **三种触发方式**（列表徽章区分）：`cron-job.org 定时`（经 `/api/hit`，有统计）/ `CF 定时` / `直连 cron-job.org`（纳管，不改远端、无统计，不上公开状态页）
 - 故障推送 Telegram（10 分钟冷却），恢复时立刻再推一条
 - **Telegram 配置在设置页填**：Bot Token + Chat ID 存 D1，接口只回掩码；有「发送测试消息」按钮，配好当场验证
 - 状态页右上角有 admin 入口（盾牌图标），点了未登录会跳 `/login`
@@ -138,7 +141,7 @@ sh scripts/preflight.sh          # 检查配置是否填全
 npx wrangler tail                # 看实时日志
 ```
 
-管理页点「同步 cron-job.org」可以核对本地与远端是否一致（消耗 1 次 API 配额），缺失的能一键重建，外部任务能一键导入。
+管理页点「同步 cron-job.org」可以核对本地与远端是否一致（消耗 1 次 API 配额），缺失的能一键重建，外部任务可以「仅纳管」或「接管并统计」。
 
 ---
 
@@ -162,10 +165,10 @@ npx wrangler tail                # 看实时日志
 | `POST` | `/api/logout` | 登出 |
 | `GET` | `/api/monitors` | 监控项列表 + 统计（需登录） |
 | `POST` | `/api/monitors` | 新建（`trigger=cf` 时不碰 cron-job.org，否则建 job） |
-| `PUT` | `/api/monitors/:id` | 编辑（切换触发方式时自动建/删远端 job） |
+| `PUT` | `/api/monitors/:id` | 编辑（切换触发方式时自动建/删远端 job；`trigger=external` 走直连不改写 URL） |
 | `POST` | `/api/monitors/:id/toggle` | 暂停 / 启用 |
 | `POST` | `/api/monitors/:id/test` | 立即检查一次（来源记为 `manual`，会计入统计） |
-| `DELETE` | `/api/monitors/:id` | 删除（同时删远端 job 和历史） |
+| `DELETE` | `/api/monitors/:id` | 删除（同时删远端 job 和历史；直连模式只解除纳管，不动远端任务） |
 | `GET` | `/api/monitors/:id/checks` | 最近检查明细 |
 | `GET` | `/api/hit?id=&k=` | **cron-job.org 回调**，验签后抓取并落库 |
 | `GET` | `/api/migrate/legacy` | 查看 1.x 旧数据待迁移数量 |
@@ -174,7 +177,8 @@ npx wrangler tail                # 看实时日志
 | `POST` | `/api/settings` | 保存设置：`showUrl` / `tgChatId` / `tgBotToken` / `tgPushEnabled` / `clearToken` |
 | `POST` | `/api/settings/test-telegram` | 发一条测试消息，验证 Bot Token 和 Chat ID |
 | `POST` | `/api/cron/sync` | 双向核对：标记远端已删除的任务、列出孤儿和外部任务 |
-| `POST` | `/api/cron/import` | 把远端外部任务导入成本站监控（会改成经 `/api/hit`） |
+| `POST` | `/api/cron/import` | 纳管远端外部任务；`takeover:true` 才把它改成经 `/api/hit`，默认不动远端 |
+| `POST` | `/api/monitors/:id/direct` | 把已接管的监控改回直连，远端 URL 还原成目标站 |
 | `DELETE` | `/api/cron/jobs/:jobId` | 删除远端孤儿任务 |
 | `POST` | `/api/monitors/:id/rebuild` | 远端 job 被删后重建（保留本地历史） |
 | `GET` | `/api/health` | 存活探针 |

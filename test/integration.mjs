@@ -722,24 +722,30 @@ async function main() {
     assert.ok(m.jobId);
   });
 
-  await t('外部任务出现在同步报告并可导入', async () => {
+  const makeExternalJob = async (path, title) => {
     const res = await fetch(`http://127.0.0.1:${CRON_PORT}/jobs`, {
       method: 'PUT',
       headers: { authorization: 'Bearer test-key', 'content-type': 'application/json' },
       body: JSON.stringify({
         job: {
-          url: `http://127.0.0.1:${TARGET_PORT}/external`,
-          title: '外部任务',
+          url: `http://127.0.0.1:${TARGET_PORT}${path}`,
+          title,
           enabled: true,
           schedule: { timezone: 'Asia/Shanghai', minutes: [0], hours: [-1], mdays: [-1], months: [-1], wdays: [-1] },
         },
       }),
     });
-    const { jobId } = await res.json();
+    return (await res.json()).jobId;
+  };
+
+  await t('外部任务出现在同步报告，仅纳管不改远端 URL', async () => {
+    const jobId = await makeExternalJob('/external', '外部任务');
+    const target = `http://127.0.0.1:${TARGET_PORT}/external`;
 
     const sync = await call('/api/cron/sync', { method: 'POST' });
     assert.ok(sync.json.report.external.some((x) => x.jobId === jobId), '应识别为外部任务');
 
+    const before = (await cronRequests()).requests.length;
     const imp = await call('/api/cron/import', { method: 'POST', body: { jobId } });
     assert.equal(imp.status, 200, imp.text);
 
@@ -747,11 +753,87 @@ async function main() {
     const m = list.json.monitors.find((x) => x.id === imp.json.id);
     assert.equal(m.jobId, jobId);
     assert.equal(m.cron, '0 * * * *');
+    assert.equal(m.trigger, 'external', '默认纳管应为直连模式');
+    assert.equal(m.imported, true);
+
+    // 关键回归：纳管不能动远端任务
+    const reqs = (await cronRequests()).requests.slice(before);
+    assert.equal(reqs.filter((q) => q.method === 'PATCH' || q.method === 'PUT').length, 0, '纳管不应改写远端任务');
+    assert.equal(cronState.jobs.get(jobId).url, target, '远端 URL 应保持原样');
+  });
+
+  await t('接管导入才会把远端改成 /api/hit', async () => {
+    const jobId = await makeExternalJob('/external2', '外部任务2');
+    const imp = await call('/api/cron/import', { method: 'POST', body: { jobId, takeover: true } });
+    assert.equal(imp.status, 200, imp.text);
+
+    const list = await call('/api/monitors');
+    const m = list.json.monitors.find((x) => x.id === imp.json.id);
+    assert.equal(m.trigger, 'cronjob');
 
     const reqs = await cronRequests();
-    const rewritten = reqs.requests.filter((q) => q.method === 'PATCH' && q.path === `/jobs/${jobId}`);
-    assert.ok(rewritten.length > 0, '导入后应把远端任务改指向 /api/hit');
-    assert.ok(String(rewritten.at(-1).body.job.url).includes('/api/hit?id='));
+    const patched = reqs.requests.filter((q) => q.method === 'PATCH' && q.path === `/jobs/${jobId}`);
+    assert.ok(patched.length > 0, '接管后应 PATCH 远端任务');
+    const rewritten = String(patched.at(-1).body.job.url);
+    assert.ok(rewritten.includes('/api/hit?id='));
+    // 回归：回调地址必须带真 hitKey，否则 /api/hit 验签失败，接管等于白接
+    assert.ok(!rewritten.includes('undefined'), `回调地址缺少 hitKey：${rewritten}`);
+    const hit = await fetch(rewritten);
+    assert.equal(hit.status, 200, '接管后的回调地址应当能验签通过');
+    assert.equal((await hit.json()).ok, true);
+    assert.equal(m.url, `http://127.0.0.1:${TARGET_PORT}/external2`, '原目标站要留在监控项里');
+  });
+
+  await t('改回直连：远端 URL 还原成目标站', async () => {
+    const jobId = await makeExternalJob('/external3', '外部任务3');
+    const imp = await call('/api/cron/import', { method: 'POST', body: { jobId, takeover: true } });
+    const id = imp.json.id;
+
+    const back = await call(`/api/monitors/${id}/direct`, { method: 'POST' });
+    assert.equal(back.status, 200, back.text);
+    assert.equal(cronState.jobs.get(jobId).url, `http://127.0.0.1:${TARGET_PORT}/external3`);
+
+    const list = await call('/api/monitors');
+    assert.equal(list.json.monitors.find((x) => x.id === id).trigger, 'external');
+  });
+
+  await t('拒绝把 /api/hit 回调任务当监控导入', async () => {
+    const res = await fetch(`http://127.0.0.1:${CRON_PORT}/jobs`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer test-key', 'content-type': 'application/json' },
+      body: JSON.stringify({ job: { url: 'https://example.workers.dev/api/hit?id=999&k=x', title: 'x', enabled: true, schedule: { timezone: 'UTC', minutes: [0], hours: [-1], mdays: [-1], months: [-1], wdays: [-1] } } }),
+    });
+    const { jobId } = await res.json();
+    const imp = await call('/api/cron/import', { method: 'POST', body: { jobId } });
+    assert.equal(imp.status, 400, imp.text);
+  });
+
+  await t('直连任务不上公开状态页', async () => {
+    const st = await call('/api/status', { useCookie: false });
+    const names = (st.json.monitors || []).map((m) => m.name);
+    assert.ok(!names.includes('外部任务'), '直连任务不应出现在状态页');
+  });
+
+  await t('删除直连监控只解除纳管，不删远端任务', async () => {
+    const jobId = await makeExternalJob('/external4', '外部任务4');
+    const imp = await call('/api/cron/import', { method: 'POST', body: { jobId } });
+    const id = imp.json.id;
+
+    const del = await call(`/api/monitors/${id}`, { method: 'DELETE' });
+    assert.equal(del.status, 200, del.text);
+    assert.ok(del.json.note, '应提示远端任务保留');
+    assert.ok(cronState.jobs.has(jobId), '远端任务不能被删掉');
+
+    const list = await call('/api/monitors');
+    assert.ok(!list.json.monitors.some((x) => x.id === id), '本地记录应删除');
+  });
+
+  await t('删除接管过的监控仍然删远端任务', async () => {
+    const jobId = await makeExternalJob('/external5', '外部任务5');
+    const imp = await call('/api/cron/import', { method: 'POST', body: { jobId, takeover: true } });
+    const del = await call(`/api/monitors/${imp.json.id}`, { method: 'DELETE' });
+    assert.equal(del.status, 200, del.text);
+    assert.ok(!cronState.jobs.has(jobId), '接管后归属本站，应一并删除');
   });
 
   console.log('\n登出');

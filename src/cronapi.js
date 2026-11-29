@@ -125,3 +125,29 @@ export const JOB_STATUS_TEXT = {
   9: '未知错误',
   10: '被挑战页拦截',
 };
+
+/**
+ * 「直连」模式的 job：URL 就是目标站本身，不经过 Worker。
+ * 用于纳管 cron-job.org 上已有的任务 —— 不改动用户原来的任务，但本站也就记录不到检查结果。
+ */
+export function buildDirectPayload(monitor) {
+  return {
+    url: monitor.url,
+    title: `[uptime] ${monitor.name}`.slice(0, 120),
+    enabled: Boolean(monitor.enabled),
+    saveResponses: false,
+    requestTimeout: Math.min(60, Math.max(10, (monitor.timeout || 15) + 5)),
+    redirectSuccess: true,
+    requestMethod: 0,
+    schedule: monitor.schedule,
+    extendedData: { headers: {} },
+    notification: {
+      onFailure: false,
+      onFailureCount: 1,
+      onSuccess: false,
+      onDisable: true,
+      onSslCertExpiry: false,
+      mode: 0,
+    },
+  };
+}

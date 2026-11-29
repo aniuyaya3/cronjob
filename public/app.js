@@ -18,6 +18,7 @@ const ICON = {
   moon: `<svg class="ico-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>`,
   bolt: `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 10-12h-7l1-8z"/></svg>`,
   clock: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
+  link: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.5 1.5"/><path d="M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1.5-1.5"/></svg>`,
   check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`,
   alert: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 9v5M12 17.5v.5"/></svg>`,
   shield: `<svg width="17" height="17" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><g fill-rule="evenodd"><path fill="#669df6" d="M12 2L3.79 5.42v5.63c0 5.06 3.5 9.8 8.21 11c4.71-1.15 8.21-5.89 8.21-10.95V5.42Zm0 3.79a2.63 2.63 0 1 1-1.86.77A2.63 2.63 0 0 1 12 5.79m4.11 11.15A8.64 8.64 0 0 1 12 19.87a8.64 8.64 0 0 1-4.11-2.93v-2.25c0-1.67 2.74-2.52 4.11-2.52s4.11.85 4.11 2.52z"/><path fill="#4285f4" d="M12 2v3.79a2.63 2.63 0 1 1 0 5.26v1.12c1.37 0 4.11.85 4.11 2.52v2.25A8.64 8.64 0 0 1 12 19.87V22c4.71-1.15 8.21-5.89 8.21-10.95V5.42Z"/></g></svg>`,
@@ -414,14 +415,22 @@ function adminRow(m) {
   const badge =
     m.trigger === 'cf'
       ? '<span class="badge cf">' + ICON.bolt + ' CF 定时</span>'
-      : '<span class="badge cron">' + ICON.clock + ' cron-job.org</span>';
+      : m.trigger === 'external'
+        ? '<span class="badge">' + ICON.link + ' 直连 cron-job.org</span>'
+        : '<span class="badge cron">' + ICON.clock + ' cron-job.org</span>';
   const missing = m.jobMissing && m.trigger !== 'cf' ? '<span class="badge warn">远端任务已消失</span>' : '';
+  const directNote =
+    m.trigger === 'external'
+      ? '<div class="row-sub" style="color:var(--muted)">由 cron-job.org 直接检查目标站，本站不记录结果</div>'
+      : '';
+  const toDirect = m.imported && m.trigger !== 'external' ? `<button class="btn sm" data-action="direct" data-id="${m.id}">改回直连</button>` : '';
 
   return `<div class="row">
     <div class="row-main">
       <div class="row-title">${esc(m.name)} ${badge} ${missing}</div>
       <div class="row-sub">${esc(m.url)}</div>
       <div class="row-sub" style="font-family:var(--font)">${esc(m.cronText || cronText(m.cron))} · 超时 ${m.timeout}s · 期望 ${esc(m.expectStatus)}</div>
+      ${directNote}
     </div>
     <div style="text-align:right;min-width:96px">
       <span class="pill ${state[0]}"><i></i>${state[1]}</span>
@@ -429,6 +438,7 @@ function adminRow(m) {
     </div>
     <div class="row-actions">
       ${missing ? `<button class="btn sm" data-action="rebuild" data-id="${m.id}">重建任务</button>` : ''}
+      ${toDirect}
       <button class="btn sm" data-action="test" data-id="${m.id}">测试</button>
       <button class="btn sm" data-action="edit" data-id="${m.id}">编辑</button>
       <button class="btn sm" data-action="toggle" data-id="${m.id}">${m.enabled ? '暂停' : '启用'}</button>
@@ -523,7 +533,7 @@ function monitorForm(m) {
           <label>触发方式</label>
           <div class="seg">
             <label>
-              <input type="radio" name="trigger" value="cronjob" ${v.trigger !== 'cf' ? 'checked' : ''} />
+              <input type="radio" name="trigger" value="cronjob" ${v.trigger === 'cronjob' || !v.trigger ? 'checked' : ''} />
               <span class="dotmark"></span>
               <div><b>cron-job.org 定时</b><span>任意 cron 表达式，外部调度器每分钟检查</span></div>
             </label>
@@ -532,7 +542,13 @@ function monitorForm(m) {
               <span class="dotmark"></span>
               <div><b>Cloudflare 定时</b><span>Worker 内置 Cron，不依赖第三方，免费额度内</span></div>
             </label>
+            ${isEdit && v.trigger === 'external' ? `<label>
+              <input type="radio" name="trigger" value="external" checked />
+              <span class="dotmark"></span>
+              <div><b>直连（不改远端）</b><span>cron-job.org 直接检查目标站，本站不记录结果</span></div>
+            </label>` : ''}
           </div>
+          <div class="hint">从「直连」切到上面两种会改写远端任务地址，改回直连可以还原。</div>
         </div>
 
         <div class="field">
@@ -815,9 +831,12 @@ function renderSyncReport(r) {
       ${group('远端已删除', r.missing, (x) => `<div class="sync-item"><span class="grow">${esc(x.name)} <code>#${x.jobId}</code></span><button class="btn sm" data-action="rebuild" data-id="${x.id}">重建任务</button></div>`)}
       ${group('状态不一致', r.disabled, (x) => `<div class="sync-item"><span class="grow">${esc(x.name)}</span><code>${esc(x.reason)}</code></div>`)}
       ${group('本站孤儿任务（可删除）', r.orphan, (x) => `<div class="sync-item"><span class="grow">${esc(x.title || x.url)} <code>#${x.jobId}</code></span><button class="btn sm danger" data-action="dropJob" data-job="${x.jobId}">删除远端</button></div>`)}
-      ${group('外部任务（可导入）', r.external, (x) => `<div class="sync-item"><span class="grow">${esc(x.title || x.url)} <code>${esc(x.cron)}</code></span><button class="btn sm" data-action="import" data-job="${x.jobId}">导入</button></div>`)}
+      ${group('外部任务（可纳管）', r.external, (x) => `<div class="sync-item"><span class="grow">${esc(x.title || x.url)} <code>${esc(x.cron)}</code></span><button class="btn sm" data-action="import" data-job="${x.jobId}">仅纳管</button><button class="btn sm ghost" data-action="takeover" data-job="${x.jobId}">接管并统计</button></div>`)}
       ${!r.missing.length && !r.disabled.length && !r.orphan.length && !r.external.length ? '<div class="sync-group"><div class="sync-item">一切一致，没有需要处理的项目 ✅</div></div>' : ''}
-      <div class="hint" style="color:var(--muted);font-size:11.5px;margin-top:10px">导入外部任务会把它改为经本站 /api/hit 检查，这样才能记录统计。</div>
+      <div class="hint" style="color:var(--muted);font-size:11.5px;margin-top:10px">
+        「仅纳管」不动远端任务，cron-job.org 仍直接打目标站，本站看不到结果；<br />
+        「接管并统计」会把该任务的 URL 改成本站 /api/hit（原地址会记在监控项里，可随时改回直连）。
+      </div>
     </div>`;
   box.innerHTML = html;
 }
@@ -874,12 +893,18 @@ document.addEventListener('click', async (e) => {
   }
 
   if (action === 'delete' && m) {
-    const ok = await confirmBox('删除监控', `确定删除「${m.name}」？历史检查记录会一并清除，cron-job.org 上的任务也会删掉。`, '删除');
+    const ok = await confirmBox(
+      '删除监控',
+      m.trigger === 'external'
+        ? `确定删除「${m.name}」？只会解除纳管并清掉本站记录，cron-job.org 上的任务 #${m.jobId ?? '—'} 保留不动。`
+        : `确定删除「${m.name}」？历史检查记录会一并清除，cron-job.org 上的任务也会删掉。`,
+      '删除',
+    );
     if (!ok) return;
     try {
       const res = await api(`/api/monitors/${m.id}`, { method: 'DELETE' });
       if (res.warning) toast(res.warning, 'warn');
-      toast('已删除');
+      toast(res.note || '已删除');
       await loadAdmin();
     } catch (ex) {
       toast(ex.message, 'bad');
@@ -917,19 +942,48 @@ document.addEventListener('click', async (e) => {
     return;
   }
 
-  if (action === 'import') {
+  if (action === 'import' || action === 'takeover') {
     const jobId = Number(el.dataset.job);
+    const takeover = action === 'takeover';
+    if (takeover) {
+      const ok = await confirmBox(
+        '接管任务',
+        `会把 cron-job.org 上任务 #${jobId} 的地址改成经本站 /api/hit 检查，这样才能记录统计。原地址会保存在监控项里，之后可以「改回直连」。`,
+        '接管',
+      );
+      if (!ok) return;
+    }
     el.disabled = true;
-    el.textContent = '导入中…';
+    el.textContent = takeover ? '接管中…' : '纳管中…';
     try {
-      const res = await api('/api/cron/import', { method: 'POST', body: { jobId } });
-      toast('已导入');
+      const res = await api('/api/cron/import', { method: 'POST', body: { jobId, takeover } });
+      toast(takeover ? '已接管' : '已纳管');
       if (res.warning) toast(res.warning, 'warn');
       await runSync();
+      await loadAdmin();
     } catch (ex) {
       toast(ex.message, 'bad');
       el.disabled = false;
-      el.textContent = '导入';
+      el.textContent = takeover ? '接管并统计' : '仅纳管';
+    }
+  }
+
+  if (action === 'direct' && m) {
+    const ok = await confirmBox(
+      '改回直连',
+      `会把 cron-job.org 上的任务地址还原成 ${m.url}，之后本站不再记录这个站的检查结果。`,
+      '改回直连',
+    );
+    if (!ok) return;
+    el.disabled = true;
+    try {
+      await api(`/api/monitors/${m.id}/direct`, { method: 'POST' });
+      toast('已改回直连');
+      await loadAdmin();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+    } finally {
+      el.disabled = false;
     }
   }
 });

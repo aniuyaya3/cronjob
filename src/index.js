@@ -10,7 +10,7 @@ import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
 import { buildSchedule, stringifyCron, describeCron, cronMatches, CronError } from './schedule.js';
-import { createClient, buildJobPayload, hasCronApi, CronApiError } from './cronapi.js';
+import { createClient, buildJobPayload, buildDirectPayload, hasCronApi, CronApiError } from './cronapi.js';
 import { runCheck, recordCheck } from './check.js';
 import { loadStats, cleanupChecks } from './stats.js';
 import { readLegacyUrls } from './legacy.js';
@@ -30,6 +30,8 @@ const DEFAULT_TZ = 'Asia/Shanghai';
 // 触发方式：cronjob = cron-job.org 外部调度；cf = Worker 内部 Cron Trigger
 const TRIGGER_CRONJOB = 'cronjob';
 const TRIGGER_CF = 'cf';
+// 外部托管：远端 job 直接打目标站，本站只纳管不改写（也记录不到结果）
+const TRIGGER_EXTERNAL = 'external';
 // 单次 tick 最多并发检查多少个 CF 任务，避免撑爆一次 scheduled 调用
 const CF_MAX_PER_TICK = 20;
 // 清理 + 自动同步（每天各一次，走同一条每分钟的 tick）
@@ -142,6 +144,7 @@ const SCHEMA = [
     alert         INTEGER NOT NULL DEFAULT 1,
     trigger_mode  TEXT    NOT NULL DEFAULT 'cronjob',
     job_missing   INTEGER NOT NULL DEFAULT 0,
+    imported      INTEGER NOT NULL DEFAULT 0,
     job_id        INTEGER,
     last_ts       INTEGER NOT NULL DEFAULT 0,
     last_ok       INTEGER,
@@ -185,6 +188,7 @@ async function ensureSchema(env) {
       await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
       await ensureColumn(env, 'monitors', 'trigger_mode', "trigger_mode TEXT NOT NULL DEFAULT 'cronjob'");
       await ensureColumn(env, 'monitors', 'job_missing', 'job_missing INTEGER NOT NULL DEFAULT 0');
+      await ensureColumn(env, 'monitors', 'imported', 'imported INTEGER NOT NULL DEFAULT 0');
       return true;
     })().catch((e) => {
       schemaReady = null;
@@ -308,7 +312,8 @@ function rowToMonitor(row, hitKey) {
     keyword: row.keyword || '',
     enabled: Boolean(row.enabled),
     alert: Boolean(row.alert),
-    trigger: row.trigger_mode === 'cf' ? 'cf' : 'cronjob',
+    trigger: row.trigger_mode === 'cf' ? 'cf' : row.trigger_mode === 'external' ? 'external' : 'cronjob',
+    imported: Boolean(row.imported),
     jobId: row.job_id ?? null,
     jobMissing: Boolean(row.job_missing),
     hitKey,
@@ -356,7 +361,7 @@ function validateInput(body) {
   const name = String(body?.name || '').trim();
   const url = String(body?.url || '').trim();
   const cron = String(body?.cron || '').trim();
-  const trigger = body?.trigger === 'cf' ? 'cf' : 'cronjob';
+  const trigger = body?.trigger === 'cf' ? 'cf' : body?.trigger === 'external' ? 'external' : 'cronjob';
 
   if (!name) return { error: '名称不能为空' };
   if (name.length > 100) return { error: '名称太长（最多 100 字）' };
@@ -444,7 +449,7 @@ app.post('/api/monitors', requireAuth, async (c) => {
   };
 
   let warning = null;
-  if (v.trigger !== TRIGGER_CF) {
+  if (v.trigger === TRIGGER_CRONJOB) {
     try {
       const jobId = await pushJobToCron(c.env, monitor, origin);
       await c.env.DB.prepare('UPDATE monitors SET job_id = ? WHERE id = ?').bind(jobId, id).run();
@@ -498,7 +503,8 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
     schedule: JSON.parse(v.scheduleJson),
   };
 
-  const wasCf = (existing.trigger_mode || TRIGGER_CRONJOB) === TRIGGER_CF;
+  const wasMode = existing.trigger_mode || TRIGGER_CRONJOB;
+  const keepImported = existing.imported ? 1 : 0;
   let warning = null;
   let jobId = existing.job_id ?? null;
 
@@ -512,12 +518,16 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
       }
     }
     jobId = null;
-    await c.env.DB.prepare('UPDATE monitors SET job_id = NULL, job_missing = 0 WHERE id = ?').bind(id).run();
-  } else if (wasCf) {
-    // 从 CF 触发切回 cron-job.org：建一条新任务
+    await c.env.DB.prepare('UPDATE monitors SET job_id = NULL, job_missing = 0, imported = 0 WHERE id = ?').bind(id).run();
+  } else if (v.trigger === TRIGGER_EXTERNAL) {
+    // 直连：远端任务打目标站本身，本站不参与，也就记录不到结果
     try {
-      jobId = await pushJobToCron(c.env, monitor, origin);
-      await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
+      if (jobId) {
+        await createClient(c.env).updateJob(jobId, buildDirectPayload(monitor));
+      } else {
+        jobId = (await createClient(c.env).createJob(buildDirectPayload(monitor))).jobId;
+      }
+      await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0, imported = 1 WHERE id = ?').bind(jobId, id).run();
     } catch (e) {
       warning = `已保存，但同步到 cron-job.org 失败：${e.message}`;
     }
@@ -525,7 +535,8 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
     try {
       if (jobId) {
         await createClient(c.env).updateJob(jobId, buildJobPayload({ ...monitor, hitKey: await hitKeyFor(c.env, id) }, origin));
-        await c.env.DB.prepare('UPDATE monitors SET job_missing = 0 WHERE id = ?').bind(id).run();
+        const imported = wasMode === TRIGGER_EXTERNAL ? 1 : keepImported;
+        await c.env.DB.prepare('UPDATE monitors SET job_missing = 0, imported = ? WHERE id = ?').bind(imported, id).run();
       } else {
         jobId = await pushJobToCron(c.env, monitor, origin);
         await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
@@ -563,7 +574,11 @@ app.delete('/api/monitors/:id', requireAuth, async (c) => {
   if (!row) return c.json({ error: '监控项不存在' }, 404);
 
   let warning = null;
-  if (row.job_id) {
+  let note = null;
+  // 直连（纳管）的远端任务是用户自己的，删除监控项时只解除纳管，不动远端
+  if (row.job_id && (row.trigger_mode || TRIGGER_CRONJOB) === TRIGGER_EXTERNAL) {
+    note = `已解除纳管，cron-job.org 上的任务 #${row.job_id} 保留未动`;
+  } else if (row.job_id) {
     try {
       await createClient(c.env).deleteJob(row.job_id);
     } catch (e) {
@@ -574,7 +589,7 @@ app.delete('/api/monitors/:id', requireAuth, async (c) => {
     c.env.DB.prepare('DELETE FROM checks WHERE monitor_id = ?').bind(id),
     c.env.DB.prepare('DELETE FROM monitors WHERE id = ?').bind(id),
   ]);
-  return c.json({ success: true, warning });
+  return c.json({ success: true, warning, note });
 });
 
 app.post('/api/monitors/:id/test', requireAuth, async (c) => {
@@ -774,6 +789,45 @@ app.post('/api/cron/sync', requireAuth, async (c) => {
   return c.json({ success: true, report });
 });
 
+/** 把已被接管的任务改回直连：远端 URL 还原成目标站，不再经过本站 */
+app.post('/api/monitors/:id/direct', requireAuth, async (c) => {
+  const id = Number(c.req.param('id'));
+  const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
+  if (!row) return c.json({ error: '监控项不存在' }, 404);
+  if ((row.trigger_mode || TRIGGER_CRONJOB) === TRIGGER_EXTERNAL) {
+    return c.json({ error: '这个监控已经是直连模式了' }, 400);
+  }
+
+  const monitor = {
+    id,
+    name: row.name,
+    url: row.url,
+    enabled: Boolean(row.enabled),
+    timeout: row.timeout,
+    schedule: JSON.parse(row.schedule_json || '{}'),
+  };
+
+  let jobId = row.job_id ?? null;
+  try {
+    const client = createClient(c.env);
+    if (jobId) {
+      await client.updateJob(jobId, buildDirectPayload(monitor));
+    } else {
+      jobId = (await client.createJob(buildDirectPayload(monitor))).jobId;
+    }
+  } catch (e) {
+    return c.json({ error: `改回直连失败：${e.message}` }, 502);
+  }
+
+  await c.env.DB.prepare(
+    'UPDATE monitors SET trigger_mode = ?, job_id = ?, job_missing = 0, imported = 1 WHERE id = ?',
+  )
+    .bind(TRIGGER_EXTERNAL, jobId, id)
+    .run();
+
+  return c.json({ success: true, jobId });
+});
+
 /** 把 cron-job.org 上已有的（非本站建的）任务纳管成本站监控 */
 app.post('/api/cron/import', requireAuth, async (c) => {
   const body = await c.req.json().catch(() => ({}));
@@ -790,6 +844,14 @@ app.post('/api/cron/import', requireAuth, async (c) => {
 
   const dup = await c.env.DB.prepare('SELECT id FROM monitors WHERE job_id = ?').bind(jobId).first();
   if (dup) return c.json({ error: '这个任务已经导入过了' }, 409);
+  // 已经是本站回调地址的任务不能再当监控项导入，否则会自己检查自己
+  if (/\/api\/hit\b/.test(String(job.url || ''))) {
+    return c.json({ error: '这个任务的地址已经是本站的 /api/hit 回调，不需要导入' }, 400);
+  }
+
+  // takeover=true：把远端任务改写成经本站检查（能统计，但会改掉原来的 URL）
+  // 默认 false：只纳管，远端任务原样不动（本站记录不到检查结果）
+  const takeover = body?.takeover === true;
 
   const cron = stringifyCron(job.schedule);
   const timezone = job.schedule?.timezone || DEFAULT_TZ;
@@ -797,24 +859,35 @@ app.post('/api/cron/import', requireAuth, async (c) => {
   const v = validateInput({ name, url: job.url, cron, timezone, enabled: job.enabled !== false });
   if (v.error) return c.json({ error: `无法导入：${v.error}` }, 400);
 
-  const id = await insertMonitorRow(c.env, { ...v, trigger: TRIGGER_CRONJOB });
-  await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
+  const id = await insertMonitorRow(c.env, { ...v, trigger: takeover ? TRIGGER_CRONJOB : TRIGGER_EXTERNAL });
+  await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0, imported = 1 WHERE id = ?').bind(jobId, id).run();
 
-  // 把远端任务改成经本站 /api/hit，否则检查结果进不了统计
   let warning = null;
-  try {
-    await createClient(c.env).updateJob(
-      jobId,
-      buildJobPayload(
-        { id, name: v.name, url: v.url, enabled: v.enabled, timeout: v.timeout, schedule: JSON.parse(v.scheduleJson) },
-        new URL(c.req.url).origin,
-      ),
-    );
-  } catch (e) {
-    warning = `已导入，但把远端任务改为经本站检查失败：${e.message}`;
+  if (takeover) {
+    // 只有显式接管时才改写远端 URL，否则用户原来的任务会被我们悄悄改掉
+    try {
+      await createClient(c.env).updateJob(
+        jobId,
+        buildJobPayload(
+          {
+            id,
+            name: v.name,
+            url: v.url,
+            enabled: v.enabled,
+            timeout: v.timeout,
+            schedule: JSON.parse(v.scheduleJson),
+            // 少了这个回调地址会是 /api/hit?id=..&k=undefined，验签必失败
+            hitKey: await hitKeyFor(c.env, id),
+          },
+          new URL(c.req.url).origin,
+        ),
+      );
+    } catch (e) {
+      warning = `已导入，但把远端任务改为经本站检查失败：${e.message}`;
+    }
   }
 
-  return c.json({ success: true, id, warning });
+  return c.json({ success: true, id, takeover, warning });
 });
 
 /** 远端 job 被删后重建（保留原有本地历史记录） */
@@ -824,13 +897,22 @@ app.post('/api/monitors/:id/rebuild', requireAuth, async (c) => {
   if (!row) return c.json({ error: '监控项不存在' }, 404);
   if (row.trigger_mode === TRIGGER_CF) return c.json({ error: 'CF 触发的任务不需要重建远端 job' }, 400);
 
+  const monitor = {
+    id,
+    name: row.name,
+    url: row.url,
+    enabled: Boolean(row.enabled),
+    timeout: row.timeout,
+    schedule: JSON.parse(row.schedule_json || '{}'),
+  };
+
   let jobId;
   try {
-    jobId = await pushJobToCron(
-      c.env,
-      { id, name: row.name, url: row.url, enabled: Boolean(row.enabled), timeout: row.timeout, schedule: JSON.parse(row.schedule_json || '{}') },
-      new URL(c.req.url).origin,
-    );
+    // 直连模式的监控重建后仍然直连，不能被悄悄改成 /api/hit
+    jobId =
+      row.trigger_mode === TRIGGER_EXTERNAL
+        ? (await createClient(c.env).createJob(buildDirectPayload(monitor))).jobId
+        : await pushJobToCron(c.env, monitor, new URL(c.req.url).origin);
   } catch (e) {
     return c.json({ error: `重建失败：${e.message}` }, 502);
   }
@@ -1033,7 +1115,9 @@ function escapeHtml(s) {
 app.get('/api/status', async (c) => {
   const showUrl = (await cfgGet(c.env, 'status_show_url', '1')) === '1';
   const { results } = await c.env.DB.prepare(
-    'SELECT id, name, url, cron, enabled, last_ts, last_ok, last_status, last_duration, last_error FROM monitors ORDER BY id',
+    // 外部托管的任务由 cron-job.org 直接检查目标站，本站没有数据，不上公开状态页
+    `SELECT id, name, url, cron, enabled, last_ts, last_ok, last_status, last_duration, last_error
+       FROM monitors WHERE trigger_mode <> 'external' ORDER BY id`,
   ).all();
   const stats = await loadStats(
     c.env.DB,
