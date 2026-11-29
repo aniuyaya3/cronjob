@@ -10,7 +10,8 @@
     "db:init:local": "wrangler d1 execute cron --local --file=schema.sql",
     "test": "node test/unit.mjs",
     "test:e2e": "node test/integration.mjs",
-    "preflight": "sh scripts/preflight.sh"
+    "preflight": "sh scripts/preflight.sh",
+    "build": "node --check src/index.js && node --check public/app.js && echo \"syntax ok\""
   },
   "dependencies": {
     "hono": "^4.6.14"

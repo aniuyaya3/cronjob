@@ -1,0 +1,30 @@
+name = "auto-access"
+main = "src/index.js"
+compatibility_date = "2025-08-01"
+workers_dev = true
+
+# 前端静态文件
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# D1 数据库：npx wrangler d1 create cron → 把 database_id 填这里
+[[d1_databases]]
+binding = "DB"
+database_name = "cron"
+database_id = "f68f64f6-cbd5-415d-adae-e91fce86cbfe"
+
+# 每分钟 tick：CF 触发的任务在这一层调度；03:00 自动同步、04:00 清理也在其中
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+ADMIN_USERNAME = "admin"
+
+# 以下敏感项用 npx wrangler secret put <NAME> 设置：
+#   ADMIN_PASSWORD     登录密码
+#   SESSION_SECRET     会话 + hit key 签名密钥（openssl rand -hex 32）
+#   CRONJOB_API_KEY    cron-job.org 控制台 → Settings → API key
+# 可选：
+#   TG_CHAT_ID / TG_BOT_TOKEN   Telegram 告警
+#   CRON_API_BASE               自建/代理 cron-job.org 时用
