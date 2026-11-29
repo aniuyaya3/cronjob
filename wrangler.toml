@@ -12,7 +12,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "auto-access"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "f68f64f6-cbd5-415d-adae-e91fce86cbfe"
 
 # 主力调度：每分钟触发一次，由 Worker 内部判断哪些 URL 到期
 [triggers]
