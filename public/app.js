@@ -263,7 +263,9 @@ function renderMonitorRow(m) {
   <tr data-id="${m.id}">
     <td class="name">${esc(m.name)}${m.jobId ? '' : ' <span class="badge warn" title="未在 cron-job.org 创建任务">未调度</span>'}</td>
     <td class="url hide-sm" title="${esc(m.url)}">${esc(m.url)}</td>
-    <td class="hide-sm"><code class="cron">${esc(m.cron)}</code><span class="cron-desc">${esc(m.cronText)}</span></td>
+    <td class="hide-sm"><code class="cron">${esc(m.cron)}</code>${
+      m.cronText && m.cronText !== m.cron ? `<span class="cron-desc">${esc(m.cronText)}</span>` : ''
+    }</td>
     <td>${stateBadge}</td>
     <td class="hide-sm">
       <div style="font-size:12px">${fmtAgo(last?.ts)}</div>
@@ -284,13 +286,34 @@ async function renderAdmin() {
 
   view.innerHTML = '<div class="loading">加载中…</div>';
   try {
-    const data = await api('/api/monitors');
+    const [data, legacy] = await Promise.all([
+      api('/api/monitors'),
+      api('/api/migrate/legacy').catch(() => null),
+    ]);
     state.monitors = data.monitors;
     state.cronApi = data.cronApi;
     state.origin = data.origin;
 
+    const legacyBar =
+      legacy && legacy.pending > 0
+        ? `<div class="panel" style="margin-top:0;border-color:#3d3418;background:#1d1a10">
+             <div class="panel-head" style="margin-bottom:0">
+               <span style="font-size:16px">🗂️</span>
+               <div>
+                 <h2 style="font-size:14px">检测到旧版数据</h2>
+                 <div class="hint">urls 表里有 ${legacy.total} 条记录，其中 ${legacy.pending} 条还没迁移${
+                   legacy.already ? `（${legacy.already} 条已存在，会跳过）` : ''
+                 }</div>
+               </div>
+               <div class="spacer"></div>
+               <button class="primary sm" id="migrateBtn">迁移 ${legacy.pending} 条</button>
+             </div>
+           </div>`
+        : '';
+
     const rows = data.monitors.map(renderMonitorRow).join('');
     view.innerHTML = `
+      ${legacyBar}
       <div class="panel">
         <div class="panel-head">
           <h2>监控项</h2>
@@ -319,6 +342,8 @@ async function renderAdmin() {
 
     $('#addBtn').onclick = () => openEditor(null);
     $('#syncBtn').onclick = runSync;
+    const mb = $('#migrateBtn');
+    if (mb) mb.onclick = runMigrate;
 
     $$('tbody tr').forEach((tr) => {
       const id = Number(tr.dataset.id);
@@ -334,6 +359,25 @@ async function renderAdmin() {
     });
   } catch (e) {
     view.innerHTML = `<div class="empty-state">加载失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function runMigrate() {
+  const btn = $('#migrateBtn');
+  btn.disabled = true;
+  btn.textContent = '迁移中…';
+  try {
+    const r = await api('/api/migrate/legacy', { method: 'POST' });
+    const parts = [`导入 ${r.imported} 条`, `跳过 ${r.skipped} 条`];
+    if (r.jobs) parts.push(`建任务 ${r.jobs} 个`);
+    if (r.jobErrors?.length) parts.push(`${r.jobErrors.length} 条没建上任务`);
+    toast(parts.join('，'), r.warning || r.jobErrors?.length ? 'error' : 'ok');
+    if (r.warning) console.warn(r.warning, r.jobErrors);
+    renderAdmin();
+  } catch (e) {
+    toast(e.message, 'error');
+    btn.disabled = false;
+    btn.textContent = '重试';
   }
 }
 

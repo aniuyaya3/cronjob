@@ -117,6 +117,8 @@ npx wrangler tail                # 看实时日志
 | `DELETE` | `/api/monitors/:id` | 删除（同时删远端 job 和历史） |
 | `GET` | `/api/monitors/:id/checks` | 最近检查明细 |
 | `GET` | `/api/hit?id=&k=` | **cron-job.org 回调**，验签后抓取并落库 |
+| `GET` | `/api/migrate/legacy` | 查看 1.x 旧数据待迁移数量 |
+| `POST` | `/api/migrate/legacy` | 把旧 `urls` 表导入成监控项（幂等） |
 | `POST` | `/api/cron/sync` | 拉远端 job 列表核对一致性 |
 | `GET` | `/api/health` | 存活探针 |
 
@@ -160,6 +162,19 @@ npm run test:e2e  # 29 项：真 workerd + 真 D1 + 假 cron-job.org + 假靶站
 npx wrangler d1 execute cron --remote --file=schema.sql   # 建新表
 npx wrangler deploy
 ```
+
+部署完打开管理页，如果库里还有 `urls` 表，顶部会出现「检测到旧版数据」的横幅，点一下就把旧记录导入成监控项，**间隔自动换算**：
+
+| 旧 type | 新 cron |
+| --- | --- |
+| `24h_2m` / `24h` | `*/2 * * * *` |
+| `24h_5m` | `*/5 * * * *` |
+| `24h_10m` | `*/10 * * * *` |
+| `24h_30m` | `*/30 * * * *` |
+| `24h_1h` | `0 * * * *` |
+| `scheduled`（1:00-6:00 暂停） | `*/2 0,6-23 * * *` |
+
+导入时按 URL 去重，重复点不会产生重复记录；每条都会顺带在 cron-job.org 建好任务。旧 `logs` 表的历史不迁移（语义不同：那边记的是「访问成功」，这边记的是「检查结果」）。
 
 旧表不会被自动删除，也不再被读写。确认不需要旧数据后可以手动清掉：
 

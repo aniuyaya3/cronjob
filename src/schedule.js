@@ -93,30 +93,38 @@ export function parseCron(expr, timezone = 'Asia/Shanghai') {
   return schedule;
 }
 
-/** 把等差序列压回 step 形式（如每 5 分钟），压缩不了就老实罗列 */
+/** 把值列表压回紧凑写法：通配、步长、区间、列表 */
 function fmtField(arr, lo, hi) {
   if (!Array.isArray(arr) || arr.length === 0) return '*';
   if (arr.length === 1 && arr[0] === -1) return '*';
-  if (arr.length === 1) return String(arr[0]);
 
-  const step = arr[1] - arr[0];
-  const last = arr[arr.length - 1];
-  const contiguous = arr.every((v, i) => i === 0 || v - arr[i - 1] === step);
+  const vals = [...arr].sort((a, b) => a - b);
+  if (vals[0] === lo && vals[vals.length - 1] === hi && vals.length === hi - lo + 1) return '*';
 
-  // 连续区间：1,2,3,4,5 → 1-5（少于 3 个值就直接罗列，1,2 写成 1-2 反而费解）
-  if (step === 1) {
-    if (!contiguous || arr.length < 3) return arr.join(',');
-    if (arr[0] === lo && last === hi) return '*';
-    return `${arr[0]}-${last}`;
+  const step = vals.length > 1 ? vals[1] - vals[0] : 0;
+  const uniform = step > 1 && vals.every((v, i) => i === 0 || v - vals[i - 1] === step);
+  if (uniform) {
+    const last = vals[vals.length - 1];
+    // 0,5,...,55 → */5（必须真的等差，否则 0,6-23 会被错写成 */6）
+    if (vals[0] === lo && last + step > hi) return `*/${step}`;
+    if (vals.length >= 3 && last + step > hi) return `${vals[0]}-${hi}/${step}`;
   }
 
-  const coversTail = last + step > hi;
-
-  // 0,5,...,55 → */5
-  if (arr[0] === lo && coversTail) return `*/${step}`;
-  // 3,5,7（到上界）→ 3-59/2
-  if (arr.length >= 3 && contiguous && coversTail) return `${arr[0]}-${hi}/${step}`;
-  return arr.join(',');
+  // 连续段合并：0,6,7,8 → 0,6-8
+  const runs = [];
+  let start = vals[0];
+  let prev = vals[0];
+  for (let i = 1; i <= vals.length; i++) {
+    const v = vals[i];
+    if (v !== prev + 1) {
+      runs.push([start, prev]);
+      start = v;
+    }
+    prev = v;
+  }
+  return runs
+    .map(([a, b]) => (a === b ? String(a) : b - a === 1 ? `${a},${b}` : `${a}-${b}`))
+    .join(',');
 }
 
 /** 把 schedule 对象反向拼成 5 段 cron，用于展示 */
@@ -169,6 +177,18 @@ export function describeCron(expr) {
   }
 
   if (expr.trim() === '* * * * *') return '每分钟';
+
+  // 每 N 分钟，但限定了小时（例：*/2 0,6-23 * * *）
+  n = everyN(mi, '分钟');
+  if (n && dom === '*' && mon === '*' && dow === '*') {
+    return `每 ${n} 分钟（${ho === '*' ? '全天' : `${ho.replace(/,/g, '、')} 点`}）`;
+  }
+
+  // 固定分钟 + 小时列表（例：30 9,18 * * *）
+  if (/^\d+$/.test(mi) && /^[\d,-]+$/.test(ho) && dom === '*' && mon === '*' && dow === '*') {
+    return `每小时的第 ${mi} 分，仅 ${ho.replace(/,/g, '、')} 点`;
+  }
+
   return expr;
 }
 

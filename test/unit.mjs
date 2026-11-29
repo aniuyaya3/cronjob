@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { parseCron, stringifyCron, describeCron, buildSchedule, CronError } from '../src/schedule.js';
 import { buildJobPayload, hasCronApi, createClient } from '../src/cronapi.js';
 import { matchExpectStatus } from '../src/check.js';
+import { legacyTypeToCron, legacyTypeLabel } from '../src/legacy.js';
 
 let pass = 0;
 let failed = 0;
@@ -120,6 +121,18 @@ t('常见表达式有可读描述', () => {
   }
 });
 
+t('0,6-23 不会被误压成 */6（回归）', () => {
+  const s = parseCron('*/2 0,6-23 * * *');
+  assert.equal(stringifyCron(s), '*/2 0,6-23 * * *');
+  assert.equal(buildSchedule('*/2 0,6-23 * * *').cron, '*/2 0,6-23 * * *');
+  assert.ok(!stringifyCron(s).includes('*/6'));
+});
+
+t('限定小时的分钟级表达式有可读描述', () => {
+  assert.equal(describeCron('*/2 0,6-23 * * *'), '每 2 分钟（0、6-23 点）');
+  assert.match(describeCron('30 9,18 * * *'), /30 分/);
+});
+
 t('描述不会抛错', () => {
   for (const expr of ['*/7 * * * *', '3 4 5 6 0', '0 0 1 * *']) {
     assert.equal(typeof describeCron(expr), 'string');
@@ -209,6 +222,40 @@ t('逗号组合 2xx,3xx', () => {
 t('空值默认 2xx', () => {
   assert.equal(matchExpectStatus(200, ''), true);
   assert.equal(matchExpectStatus(500, ''), false);
+});
+
+console.log('\n1.x 数据迁移映射');
+
+t('旧间隔枚举 → 等价 cron', () => {
+  assert.equal(legacyTypeToCron('24h_2m'), '*/2 * * * *');
+  assert.equal(legacyTypeToCron('24h_5m'), '*/5 * * * *');
+  assert.equal(legacyTypeToCron('24h_10m'), '*/10 * * * *');
+  assert.equal(legacyTypeToCron('24h_30m'), '*/30 * * * *');
+  assert.equal(legacyTypeToCron('24h_1h'), '0 * * * *');
+});
+
+t('scheduled 模式保留 1-6 点不访问', () => {
+  const s = parseCron(legacyTypeToCron('scheduled'));
+  assert.deepEqual(s.hours, [0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]);
+  assert.ok(!s.hours.includes(1) && !s.hours.includes(5));
+});
+
+t('老别名 24h 与空值回落到 2 分钟', () => {
+  assert.equal(legacyTypeToCron('24h'), '*/2 * * * *');
+  assert.equal(legacyTypeToCron(''), '*/2 * * * *');
+  assert.equal(legacyTypeToCron(undefined), '*/2 * * * *');
+  assert.equal(legacyTypeToCron('乱七八糟'), '*/2 * * * *');
+});
+
+t('映射出的 cron 都能被解析', () => {
+  for (const t of ['24h_2m', '24h_5m', '24h_10m', '24h_30m', '24h_1h', 'scheduled']) {
+    assert.doesNotThrow(() => parseCron(legacyTypeToCron(t)), t);
+  }
+});
+
+t('旧类型有中文描述', () => {
+  assert.match(legacyTypeLabel('24h_5m'), /5 分钟/);
+  assert.match(legacyTypeLabel('scheduled'), /暂停/);
 });
 
 console.log('\n统计分桶');

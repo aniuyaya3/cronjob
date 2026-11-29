@@ -13,6 +13,7 @@ import { buildSchedule, stringifyCron, describeCron, CronError } from './schedul
 import { createClient, buildJobPayload, hasCronApi, CronApiError } from './cronapi.js';
 import { runCheck, recordCheck } from './check.js';
 import { loadStats, cleanupChecks } from './stats.js';
+import { readLegacyUrls } from './legacy.js';
 
 const app = new Hono();
 
@@ -364,21 +365,10 @@ function validateInput(body) {
   };
 }
 
-/** 把监控项 + 站点域名交给 cron-job.org，返回 jobId */
-async function pushJobToCron(env, monitor, origin) {
-  const client = createClient(env);
-  const payload = buildJobPayload({ ...monitor, hitKey: await hitKeyFor(env, monitor.id) }, origin);
-  const res = await client.createJob(payload);
-  return res.jobId;
-}
-
-app.post('/api/monitors', requireAuth, async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const v = validateInput(body);
-  if (v.error) return c.json({ error: v.error }, 400);
-
+/** 插一行监控项，返回新 id */
+async function insertMonitorRow(env, v) {
   const now = Date.now();
-  const ins = await c.env.DB.prepare(
+  const ins = await env.DB.prepare(
     `INSERT INTO monitors (name, url, method, cron, timezone, schedule_json, timeout, expect_status, keyword,
                            enabled, alert, job_id, last_ts, created_at)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 0, ?12)`,
@@ -398,8 +388,23 @@ app.post('/api/monitors', requireAuth, async (c) => {
       now,
     )
     .run();
+  return ins.meta?.last_row_id;
+}
 
-  const id = ins.meta?.last_row_id;
+/** 把监控项 + 站点域名交给 cron-job.org，返回 jobId */
+async function pushJobToCron(env, monitor, origin) {
+  const client = createClient(env);
+  const payload = buildJobPayload({ ...monitor, hitKey: await hitKeyFor(env, monitor.id) }, origin);
+  const res = await client.createJob(payload);
+  return res.jobId;
+}
+
+app.post('/api/monitors', requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const v = validateInput(body);
+  if (v.error) return c.json({ error: v.error }, 400);
+
+  const id = await insertMonitorRow(c.env, v);
   const origin = new URL(c.req.url).origin;
   const monitor = {
     id,
@@ -533,6 +538,99 @@ app.post('/api/monitors/:id/test', requireAuth, async (c) => {
   const result = await runCheck(monitor);
   await recordCheck(c.env, monitor, result, 'manual');
   return c.json({ success: true, result });
+});
+
+/* ------------------------------------------------------------------ *
+ * 1.x 数据迁移（urls 表 → monitors）
+ * ------------------------------------------------------------------ */
+
+app.get('/api/migrate/legacy', requireAuth, async (c) => {
+  const rows = await readLegacyUrls(c.env.DB);
+  const { results } = await c.env.DB.prepare('SELECT url FROM monitors').all();
+  const existing = new Set((results || []).map((r) => r.url));
+  const pending = rows.filter((r) => r.url && !existing.has(r.url));
+
+  return c.json({
+    available: rows.length > 0,
+    total: rows.length,
+    pending: pending.length,
+    already: rows.length - pending.length,
+    preview: pending.slice(0, 30),
+  });
+});
+
+app.post('/api/migrate/legacy', requireAuth, async (c) => {
+  const rows = await readLegacyUrls(c.env.DB);
+  if (!rows.length) {
+    return c.json({ success: true, imported: 0, skipped: 0, jobs: 0, warning: '没有找到旧数据：urls 表不存在或为空' });
+  }
+
+  const { results } = await c.env.DB.prepare('SELECT url FROM monitors').all();
+  const existing = new Set((results || []).map((r) => r.url));
+  const origin = new URL(c.req.url).origin;
+
+  const report = { imported: 0, skipped: 0, jobs: 0, jobErrors: [], errors: [] };
+
+  for (const row of rows) {
+    let parsed;
+    try {
+      parsed = new URL(row.url);
+    } catch {
+      report.skipped += 1;
+      continue;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      report.skipped += 1;
+      continue;
+    }
+    if (existing.has(row.url)) {
+      report.skipped += 1;
+      continue;
+    }
+
+    let built;
+    try {
+      built = buildSchedule(row.cron, DEFAULT_TZ);
+    } catch (e) {
+      report.errors.push(`${row.name}：${e.message}`);
+      continue;
+    }
+
+    const v = {
+      name: row.name.slice(0, 100),
+      url: row.url,
+      cron: built.cron,
+      timezone: DEFAULT_TZ,
+      scheduleJson: JSON.stringify(built.schedule),
+      timeout: 15,
+      expectStatus: '2xx',
+      keyword: null,
+      enabled: row.enabled ? 1 : 0,
+      alert: 1,
+    };
+
+    const id = await insertMonitorRow(c.env, v);
+    existing.add(row.url);
+    report.imported += 1;
+
+    try {
+      const jobId = await pushJobToCron(
+        c.env,
+        { id, name: v.name, url: v.url, enabled: v.enabled, timeout: v.timeout, schedule: built.schedule },
+        origin,
+      );
+      await c.env.DB.prepare('UPDATE monitors SET job_id = ? WHERE id = ?').bind(jobId, id).run();
+      report.jobs += 1;
+    } catch (e) {
+      report.jobErrors.push(`${v.name}：${e.message}`);
+    }
+  }
+
+  if (report.jobErrors.length) {
+    report.warning = `${report.imported} 条已导入，但 ${report.jobErrors.length} 条没能创建定时任务`;
+  }
+
+  return c.json({ success: true, ...report });
 });
 
 /* ------------------------------------------------------------------ *

@@ -8,7 +8,7 @@
  */
 import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { rmSync, mkdtempSync } from 'node:fs';
+import { rmSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
@@ -123,6 +123,40 @@ const targetServer = http.createServer((req, res) => {
   res.end('ok');
 });
 
+/** 在 worker 启动前把 1.x 的 urls 表灌进本地 D1（模拟升级场景） */
+async function seedLegacyTables() {
+  const sql = `
+CREATE TABLE IF NOT EXISTS urls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  url TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT '24h_2m',
+  active INTEGER NOT NULL DEFAULT 1,
+  last_run INTEGER DEFAULT 0,
+  next_run INTEGER DEFAULT 0,
+  last_alert INTEGER DEFAULT 0,
+  created_at INTEGER DEFAULT 0
+);
+INSERT INTO urls (url, name, type, active) VALUES
+  ('http://127.0.0.1:${TARGET_PORT}/legacy-a', '旧-主页',   '24h_5m',   1),
+  ('http://127.0.0.1:${TARGET_PORT}/legacy-b', '旧-定时',   'scheduled', 1),
+  ('http://127.0.0.1:${TARGET_PORT}/legacy-c', '旧-已停用', '24h_1h',   0);
+`;
+  const file = path.join(STATE, 'legacy.sql');
+  writeFileSync(file, sql);
+  await new Promise((resolve, reject) => {
+    const p = spawn(
+      path.join(ROOT, 'node_modules/.bin/wrangler'),
+      ['d1', 'execute', 'cron', '--local', '--persist-to', STATE, '--file', file],
+      { cwd: ROOT, env: { ...process.env, CI: 'true', NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`灌旧表失败：${out.slice(-800)}`))));
+  });
+}
+
 const listen = (server, port) =>
   new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -208,6 +242,7 @@ const cronRequests = async () => (await fetch(`http://127.0.0.1:${CRON_PORT}/__r
 async function main() {
   await listen(cronServer, CRON_PORT);
   await listen(targetServer, TARGET_PORT);
+  await seedLegacyTables();
   console.log('wrangler dev 启动中…');
   await startWorker();
   console.log(`wrangler dev 就绪 ${BASE}\n`);
@@ -507,6 +542,51 @@ async function main() {
   await t('删除不存在的监控返回 404', async () => {
     const r = await call('/api/monitors/999999', { method: 'DELETE' });
     assert.equal(r.status, 404);
+  });
+
+  console.log('\n1.x 数据迁移');
+
+  await t('迁移预览：识别 3 条旧记录', async () => {
+    const r = await call('/api/migrate/legacy');
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.available, true);
+    assert.equal(r.json.total, 3);
+    assert.equal(r.json.pending, 3);
+    const scheduled = r.json.preview.find((x) => x.legacyType === 'scheduled');
+    assert.equal(scheduled.cron, '*/2 0,6-23 * * *');
+  });
+
+  await t('执行迁移：3 条全部导入并建好任务', async () => {
+    await fetch(`http://127.0.0.1:${CRON_PORT}/__reset`);
+    const r = await call('/api/migrate/legacy', { method: 'POST' });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.imported, 3, JSON.stringify(r.json));
+    assert.equal(r.json.skipped, 0);
+    assert.equal(r.json.jobs, 3);
+
+    const { requests } = await cronRequests();
+    assert.equal(requests.filter((q) => q.method === 'PUT' && q.path === '/jobs').length, 3);
+  });
+
+  await t('迁移后的监控项属性正确（含暂停态）', async () => {
+    const list = (await call('/api/monitors')).json.monitors;
+    const home = list.find((m) => m.name === '旧-主页');
+    const sched = list.find((m) => m.name === '旧-定时');
+    const paused = list.find((m) => m.name === '旧-已停用');
+    assert.equal(home.cron, '*/5 * * * *');
+    assert.equal(home.enabled, true);
+    assert.ok(home.jobId);
+    assert.equal(sched.cron, '*/2 0,6-23 * * *');
+    assert.equal(paused.cron, '0 * * * *');
+    assert.equal(paused.enabled, false);
+  });
+
+  await t('重复迁移是幂等的（全部跳过）', async () => {
+    const r = await call('/api/migrate/legacy', { method: 'POST' });
+    assert.equal(r.json.imported, 0);
+    assert.equal(r.json.skipped, 3);
+    const preview = await call('/api/migrate/legacy');
+    assert.equal(preview.json.pending, 0);
   });
 
   console.log('\n登出');
