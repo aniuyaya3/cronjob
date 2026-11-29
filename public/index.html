@@ -1,35 +1,27 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>站点监控 · 状态</title>
-  <meta name="description" content="轻量站点可用性监控，cron-job.org 调度，Cloudflare Workers 执行" />
-  <link rel="stylesheet" href="/styles.css" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>站点监控</title>
+  <meta name="description" content="轻量站点可用性监控 · Cloudflare Workers + D1" />
+  <meta name="color-scheme" content="dark light" />
+  <link rel="stylesheet" href="/styles.css?v=3" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📡</text></svg>" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem('aas-theme');
+        var t = saved || (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+        document.documentElement.dataset.theme = t;
+      } catch (e) { /* ignore */ }
+    })();
+  </script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand"><span class="dot"></span>站点监控 <small>uptime</small></div>
-      <nav class="tabs" id="tabs">
-        <a href="#/status" data-tab="status">状态</a>
-        <a href="#/admin" data-tab="admin">管理</a>
-      </nav>
-      <div class="spacer"></div>
-      <div class="summary" id="summary"></div>
-      <button class="ghost sm" id="authBtn" style="display:none">登录</button>
-    </div>
-  </header>
-
-  <div class="wrap">
-    <main id="view">
-      <div class="loading">加载中…</div>
-    </main>
-  </div>
-
-  <div class="toast" id="toast"></div>
-
-  <script src="/app.js"></script>
+  <div class="orbs" aria-hidden="true"><i></i><i></i><i></i></div>
+  <div id="app"><div class="boot"><span class="spinner"></span>加载中…</div></div>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script src="/app.js?v=3"></script>
 </body>
 </html>

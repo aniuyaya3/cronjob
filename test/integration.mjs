@@ -608,6 +608,122 @@ async function main() {
     assert.ok(r.json.jobId, '重试后仍应拿到 jobId');
   });
 
+  console.log('\n触发方式 / 路径路由 / 设置');
+
+  await t('GET /login 与 /admin 返回同一个 SPA', async () => {
+    for (const path of ['/login', '/admin']) {
+      const r = await call(path, { useCookie: false });
+      assert.equal(r.status, 200, path);
+      assert.ok(r.text.includes('站点监控'), path);
+    }
+  });
+
+  let cfId;
+  await t('创建 CF 触发监控：不调用 cron-job.org', async () => {
+    await fetch(`http://127.0.0.1:${CRON_PORT}/__reset`);
+    const r = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'CF 任务', url: `http://127.0.0.1:${TARGET_PORT}/cf`, cron: '* * * * *', trigger: 'cf' },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.trigger, 'cf');
+    assert.equal(r.json.jobId, null);
+    cfId = r.json.id;
+    const reqs = await cronRequests();
+    assert.equal(reqs.apiCalls, 0, 'CF 触发不该碰 cron-job.org');
+  });
+
+  await t('CF 任务切回 cron-job.org 会建远端 job', async () => {
+    const r = await call(`/api/monitors/${cfId}`, {
+      method: 'PUT',
+      body: { name: 'CF 任务', url: `http://127.0.0.1:${TARGET_PORT}/cf`, cron: '*/5 * * * *', trigger: 'cronjob' },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.ok(r.json.jobId, '切回外部调度应建 job');
+  });
+
+  await t('状态页域名开关：关闭后不返回 url', async () => {
+    let r = await call('/api/settings', { method: 'POST', body: { showUrl: false } });
+    assert.equal(r.json.showUrl, false);
+    let st = await call('/api/status', { useCookie: false });
+    assert.equal(st.json.showUrl, false);
+    assert.ok(st.json.monitors.every((m) => m.url === null), '关闭后不该返回 url');
+
+    await call('/api/settings', { method: 'POST', body: { showUrl: true } });
+    st = await call('/api/status', { useCookie: false });
+    assert.ok(st.json.monitors.some((m) => m.url), '恢复后应返回 url');
+  });
+
+  console.log('\n双向同步');
+
+  let syncId;
+  await t('远端删除 job → 同步标记缺失', async () => {
+    const created = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: '同步站', url: `http://127.0.0.1:${TARGET_PORT}/sync`, cron: '*/5 * * * *' },
+    });
+    syncId = created.json.id;
+    const jobId = created.json.jobId;
+    assert.ok(jobId);
+
+    // 模拟用户在 cron-job.org 后台把任务删了
+    const res = await fetch(`http://127.0.0.1:${CRON_PORT}/jobs/${jobId}`, {
+      method: 'DELETE',
+      headers: { authorization: 'Bearer test-key' },
+    });
+    assert.equal(res.status, 200);
+
+    const r = await call('/api/cron/sync', { method: 'POST' });
+    assert.equal(r.status, 200, r.text);
+    assert.ok(r.json.report.missing.some((x) => x.id === syncId), '应报告缺失');
+
+    const list = await call('/api/monitors');
+    assert.equal(list.json.monitors.find((m) => m.id === syncId).jobMissing, true);
+  });
+
+  await t('重建任务 → jobMissing 清除', async () => {
+    const r = await call(`/api/monitors/${syncId}/rebuild`, { method: 'POST' });
+    assert.equal(r.status, 200, r.text);
+    assert.ok(r.json.jobId);
+
+    const list = await call('/api/monitors');
+    const m = list.json.monitors.find((x) => x.id === syncId);
+    assert.equal(m.jobMissing, false);
+    assert.ok(m.jobId);
+  });
+
+  await t('外部任务出现在同步报告并可导入', async () => {
+    const res = await fetch(`http://127.0.0.1:${CRON_PORT}/jobs`, {
+      method: 'PUT',
+      headers: { authorization: 'Bearer test-key', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        job: {
+          url: `http://127.0.0.1:${TARGET_PORT}/external`,
+          title: '外部任务',
+          enabled: true,
+          schedule: { timezone: 'Asia/Shanghai', minutes: [0], hours: [-1], mdays: [-1], months: [-1], wdays: [-1] },
+        },
+      }),
+    });
+    const { jobId } = await res.json();
+
+    const sync = await call('/api/cron/sync', { method: 'POST' });
+    assert.ok(sync.json.report.external.some((x) => x.jobId === jobId), '应识别为外部任务');
+
+    const imp = await call('/api/cron/import', { method: 'POST', body: { jobId } });
+    assert.equal(imp.status, 200, imp.text);
+
+    const list = await call('/api/monitors');
+    const m = list.json.monitors.find((x) => x.id === imp.json.id);
+    assert.equal(m.jobId, jobId);
+    assert.equal(m.cron, '0 * * * *');
+
+    const reqs = await cronRequests();
+    const rewritten = reqs.requests.filter((q) => q.method === 'PATCH' && q.path === `/jobs/${jobId}`);
+    assert.ok(rewritten.length > 0, '导入后应把远端任务改指向 /api/hit');
+    assert.ok(String(rewritten.at(-1).body.job.url).includes('/api/hit?id='));
+  });
+
   console.log('\n登出');
 
   await t('登出后 /api/monitors 返回 401', async () => {

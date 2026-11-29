@@ -9,7 +9,7 @@
 import { Hono } from 'hono';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 
-import { buildSchedule, stringifyCron, describeCron, CronError } from './schedule.js';
+import { buildSchedule, stringifyCron, describeCron, cronMatches, CronError } from './schedule.js';
 import { createClient, buildJobPayload, hasCronApi, CronApiError } from './cronapi.js';
 import { runCheck, recordCheck } from './check.js';
 import { loadStats, cleanupChecks } from './stats.js';
@@ -26,6 +26,15 @@ const MAX_LOGIN_FAILS = 5;
 const LOGIN_LOCK_MS = 5 * 60 * 1000;
 const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 const DEFAULT_TZ = 'Asia/Shanghai';
+
+// 触发方式：cronjob = cron-job.org 外部调度；cf = Worker 内部 Cron Trigger
+const TRIGGER_CRONJOB = 'cronjob';
+const TRIGGER_CF = 'cf';
+// 单次 tick 最多并发检查多少个 CF 任务，避免撑爆一次 scheduled 调用
+const CF_MAX_PER_TICK = 20;
+// 清理 + 自动同步（每天各一次，走同一条每分钟的 tick）
+const CLEANUP_CRON = '0 4 * * *';
+const SYNC_CRON = '0 3 * * *';
 
 const encoder = new TextEncoder();
 
@@ -131,6 +140,8 @@ const SCHEMA = [
     keyword       TEXT,
     enabled       INTEGER NOT NULL DEFAULT 1,
     alert         INTEGER NOT NULL DEFAULT 1,
+    trigger_mode  TEXT    NOT NULL DEFAULT 'cronjob',
+    job_missing   INTEGER NOT NULL DEFAULT 0,
     job_id        INTEGER,
     last_ts       INTEGER NOT NULL DEFAULT 0,
     last_ok       INTEGER,
@@ -159,16 +170,27 @@ const SCHEMA = [
   )`,
 ];
 
+/** 老库补列：SQLite 没有 ADD COLUMN IF NOT EXISTS，只能先查 PRAGMA */
+async function ensureColumn(env, table, column, ddl) {
+  const { results } = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+  if (!(results || []).some((c) => c.name === column)) {
+    await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${ddl}`).run();
+  }
+}
+
 async function ensureSchema(env) {
   if (!env.DB) return;
   if (!schemaReady) {
-    schemaReady = env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)))
-      .then(() => true)
-      .catch((e) => {
-        schemaReady = null;
-        console.error('ensureSchema failed', e?.message);
-        throw e;
-      });
+    schemaReady = (async () => {
+      await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
+      await ensureColumn(env, 'monitors', 'trigger_mode', "trigger_mode TEXT NOT NULL DEFAULT 'cronjob'");
+      await ensureColumn(env, 'monitors', 'job_missing', 'job_missing INTEGER NOT NULL DEFAULT 0');
+      return true;
+    })().catch((e) => {
+      schemaReady = null;
+      console.error('ensureSchema failed', e?.message);
+      throw e;
+    });
   }
   return schemaReady;
 }
@@ -285,7 +307,9 @@ function rowToMonitor(row, hitKey) {
     keyword: row.keyword || '',
     enabled: Boolean(row.enabled),
     alert: Boolean(row.alert),
+    trigger: row.trigger_mode === 'cf' ? 'cf' : 'cronjob',
     jobId: row.job_id ?? null,
+    jobMissing: Boolean(row.job_missing),
     hitKey,
     last: row.last_ts
       ? {
@@ -331,6 +355,7 @@ function validateInput(body) {
   const name = String(body?.name || '').trim();
   const url = String(body?.url || '').trim();
   const cron = String(body?.cron || '').trim();
+  const trigger = body?.trigger === 'cf' ? 'cf' : 'cronjob';
 
   if (!name) return { error: '名称不能为空' };
   if (name.length > 100) return { error: '名称太长（最多 100 字）' };
@@ -362,6 +387,7 @@ function validateInput(body) {
     keyword: String(body?.keyword || '').trim() || null,
     enabled: body?.enabled === false ? 0 : 1,
     alert: body?.alert === false ? 0 : 1,
+    trigger,
   };
 }
 
@@ -370,8 +396,8 @@ async function insertMonitorRow(env, v) {
   const now = Date.now();
   const ins = await env.DB.prepare(
     `INSERT INTO monitors (name, url, method, cron, timezone, schedule_json, timeout, expect_status, keyword,
-                           enabled, alert, job_id, last_ts, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 0, ?12)`,
+                           enabled, alert, trigger_mode, job_id, last_ts, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, 0, ?13)`,
   )
     .bind(
       v.name,
@@ -385,6 +411,7 @@ async function insertMonitorRow(env, v) {
       v.keyword,
       v.enabled,
       v.alert,
+      v.trigger || TRIGGER_CRONJOB,
       now,
     )
     .run();
@@ -416,15 +443,17 @@ app.post('/api/monitors', requireAuth, async (c) => {
   };
 
   let warning = null;
-  try {
-    const jobId = await pushJobToCron(c.env, monitor, origin);
-    await c.env.DB.prepare('UPDATE monitors SET job_id = ? WHERE id = ?').bind(jobId, id).run();
-    monitor.job_id = jobId;
-  } catch (e) {
-    warning = `监控已保存，但同步到 cron-job.org 失败：${e.message}`;
+  if (v.trigger !== TRIGGER_CF) {
+    try {
+      const jobId = await pushJobToCron(c.env, monitor, origin);
+      await c.env.DB.prepare('UPDATE monitors SET job_id = ? WHERE id = ?').bind(jobId, id).run();
+      monitor.job_id = jobId;
+    } catch (e) {
+      warning = `监控已保存，但同步到 cron-job.org 失败：${e.message}`;
+    }
   }
 
-  return c.json({ success: true, id, jobId: monitor.job_id ?? null, warning });
+  return c.json({ success: true, id, trigger: v.trigger, jobId: monitor.job_id ?? null, warning });
 });
 
 app.put('/api/monitors/:id', requireAuth, async (c) => {
@@ -439,8 +468,8 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
   await c.env.DB.prepare(
     `UPDATE monitors
         SET name = ?1, url = ?2, cron = ?3, timezone = ?4, schedule_json = ?5,
-            timeout = ?6, expect_status = ?7, keyword = ?8, enabled = ?9, alert = ?10
-      WHERE id = ?11`,
+            timeout = ?6, expect_status = ?7, keyword = ?8, enabled = ?9, alert = ?10, trigger_mode = ?11
+      WHERE id = ?12`,
   )
     .bind(
       v.name,
@@ -453,6 +482,7 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
       v.keyword,
       v.enabled,
       v.alert,
+      v.trigger,
       id,
     )
     .run();
@@ -467,20 +497,44 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
     schedule: JSON.parse(v.scheduleJson),
   };
 
+  const wasCf = (existing.trigger_mode || TRIGGER_CRONJOB) === TRIGGER_CF;
   let warning = null;
-  let jobId = existing.job_id;
-  try {
+  let jobId = existing.job_id ?? null;
+
+  if (v.trigger === TRIGGER_CF) {
+    // 切到 CF 触发：删掉 cron-job.org 上的旧任务，避免同一监控被两边各跑一遍
     if (jobId) {
-      await createClient(c.env).updateJob(jobId, buildJobPayload({ ...monitor, hitKey: await hitKeyFor(c.env, id) }, origin));
-    } else {
-      jobId = await pushJobToCron(c.env, monitor, origin);
-      await c.env.DB.prepare('UPDATE monitors SET job_id = ? WHERE id = ?').bind(jobId, id).run();
+      try {
+        await createClient(c.env).deleteJob(jobId);
+      } catch (e) {
+        if (e.status !== 404) warning = `已改为 CF 触发，但删除 cron-job.org 旧任务失败：${e.message}`;
+      }
     }
-  } catch (e) {
-    warning = `已保存，但同步到 cron-job.org 失败：${e.message}`;
+    jobId = null;
+    await c.env.DB.prepare('UPDATE monitors SET job_id = NULL, job_missing = 0 WHERE id = ?').bind(id).run();
+  } else if (wasCf) {
+    // 从 CF 触发切回 cron-job.org：建一条新任务
+    try {
+      jobId = await pushJobToCron(c.env, monitor, origin);
+      await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
+    } catch (e) {
+      warning = `已保存，但同步到 cron-job.org 失败：${e.message}`;
+    }
+  } else {
+    try {
+      if (jobId) {
+        await createClient(c.env).updateJob(jobId, buildJobPayload({ ...monitor, hitKey: await hitKeyFor(c.env, id) }, origin));
+        await c.env.DB.prepare('UPDATE monitors SET job_missing = 0 WHERE id = ?').bind(id).run();
+      } else {
+        jobId = await pushJobToCron(c.env, monitor, origin);
+        await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
+      }
+    } catch (e) {
+      warning = `已保存，但同步到 cron-job.org 失败：${e.message}`;
+    }
   }
 
-  return c.json({ success: true, jobId: jobId ?? null, warning });
+  return c.json({ success: true, trigger: v.trigger, jobId: jobId ?? null, warning });
 });
 
 app.post('/api/monitors/:id/toggle', requireAuth, async (c) => {
@@ -492,7 +546,7 @@ app.post('/api/monitors/:id/toggle', requireAuth, async (c) => {
   await c.env.DB.prepare('UPDATE monitors SET enabled = ? WHERE id = ?').bind(next, id).run();
 
   let warning = null;
-  if (row.job_id) {
+  if (row.job_id && (row.trigger_mode || TRIGGER_CRONJOB) !== TRIGGER_CF) {
     try {
       await createClient(c.env).updateJob(row.job_id, { enabled: Boolean(next) });
     } catch (e) {
@@ -654,29 +708,243 @@ app.post('/api/cron/sync', requireAuth, async (c) => {
   }
 
   const remote = new Map(jobs.map((j) => [j.jobId, j]));
-  const { results } = await c.env.DB.prepare('SELECT id, name, job_id, enabled FROM monitors').all();
+  const { results } = await c.env.DB.prepare(
+    'SELECT id, name, url, cron, enabled, job_id, trigger_mode FROM monitors',
+  ).all();
 
-  const report = { total: results.length, remoteJobs: jobs.length, ok: 0, missing: [], disabled: [], orphan: [] };
-  const localIds = new Set();
+  const report = {
+    total: results.length,
+    remoteJobs: jobs.length,
+    ok: 0,
+    cf: 0,
+    missing: [],
+    disabled: [],
+    orphan: [],
+    external: [],
+  };
+  const localJobIds = new Set();
 
   for (const row of results) {
+    if (row.trigger_mode === 'cf') {
+      report.cf += 1;
+      continue;
+    }
     if (row.job_id && remote.has(row.job_id)) {
-      localIds.add(row.job_id);
+      localJobIds.add(row.job_id);
       const j = remote.get(row.job_id);
-      if (j.enabled && !row.enabled) report.disabled.push({ id: row.id, name: row.name, reason: '本地暂停，远端还在跑' });
-      if (!j.enabled && row.enabled) report.disabled.push({ id: row.id, name: row.name, reason: '远端暂停，本地是启用' });
-      if (j.enabled === Boolean(row.enabled)) report.ok += 1;
+      if (j.enabled && !row.enabled) {
+        report.disabled.push({ id: row.id, name: row.name, reason: '本地暂停，远端仍在运行' });
+      } else if (!j.enabled && row.enabled) {
+        report.disabled.push({ id: row.id, name: row.name, reason: '远端已暂停，本地是启用' });
+      } else {
+        report.ok += 1;
+      }
     } else if (row.job_id) {
       report.missing.push({ id: row.id, name: row.name, jobId: row.job_id });
     }
   }
 
   for (const j of jobs) {
-    if (!localIds.has(j.jobId)) report.orphan.push({ jobId: j.jobId, title: j.title, url: j.url, enabled: j.enabled });
+    if (localJobIds.has(j.jobId)) continue;
+    const m = /\/api\/hit\?[^#]*\bid=(\d+)/.exec(j.url || '');
+    if (m) {
+      report.orphan.push({ jobId: j.jobId, title: j.title, url: j.url, monitorId: Number(m[1]) });
+    } else {
+      report.external.push({
+        jobId: j.jobId,
+        title: j.title,
+        url: j.url,
+        enabled: Boolean(j.enabled),
+        cron: stringifyCron(j.schedule),
+        cronText: describeCron(stringifyCron(j.schedule)),
+      });
+    }
   }
+
+  // 顺手把本地 job_missing 标记刷新（哪边删了，下次打开管理页就能看到）
+  const stmts = [
+    ...report.missing.map((m) => c.env.DB.prepare('UPDATE monitors SET job_missing = 1 WHERE id = ?').bind(m.id)),
+    ...results
+      .filter((row) => row.trigger_mode !== 'cf' && row.job_id && remote.has(row.job_id))
+      .map((row) => c.env.DB.prepare('UPDATE monitors SET job_missing = 0 WHERE id = ?').bind(row.id)),
+  ];
+  for (let i = 0; i < stmts.length; i += 50) await c.env.DB.batch(stmts.slice(i, i + 50));
 
   return c.json({ success: true, report });
 });
+
+/** 把 cron-job.org 上已有的（非本站建的）任务纳管成本站监控 */
+app.post('/api/cron/import', requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const jobId = Number(body?.jobId);
+  if (!jobId) return c.json({ error: '缺少 jobId' }, 400);
+
+  let job;
+  try {
+    job = ((await createClient(c.env).listJobs()).jobs || []).find((j) => j.jobId === jobId);
+  } catch (e) {
+    return c.json({ error: e.message }, 502);
+  }
+  if (!job) return c.json({ error: '远端任务不存在' }, 404);
+
+  const dup = await c.env.DB.prepare('SELECT id FROM monitors WHERE job_id = ?').bind(jobId).first();
+  if (dup) return c.json({ error: '这个任务已经导入过了' }, 409);
+
+  const cron = stringifyCron(job.schedule);
+  const timezone = job.schedule?.timezone || DEFAULT_TZ;
+  const name = String(job.title || '').replace(/^\[uptime\]\s*/i, '').trim() || `外部任务 ${jobId}`;
+  const v = validateInput({ name, url: job.url, cron, timezone, enabled: job.enabled !== false });
+  if (v.error) return c.json({ error: `无法导入：${v.error}` }, 400);
+
+  const id = await insertMonitorRow(c.env, { ...v, trigger: TRIGGER_CRONJOB });
+  await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
+
+  // 把远端任务改成经本站 /api/hit，否则检查结果进不了统计
+  let warning = null;
+  try {
+    await createClient(c.env).updateJob(
+      jobId,
+      buildJobPayload(
+        { id, name: v.name, url: v.url, enabled: v.enabled, timeout: v.timeout, schedule: JSON.parse(v.scheduleJson) },
+        new URL(c.req.url).origin,
+      ),
+    );
+  } catch (e) {
+    warning = `已导入，但把远端任务改为经本站检查失败：${e.message}`;
+  }
+
+  return c.json({ success: true, id, warning });
+});
+
+/** 远端 job 被删后重建（保留原有本地历史记录） */
+app.post('/api/monitors/:id/rebuild', requireAuth, async (c) => {
+  const id = Number(c.req.param('id'));
+  const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
+  if (!row) return c.json({ error: '监控项不存在' }, 404);
+  if (row.trigger_mode === TRIGGER_CF) return c.json({ error: 'CF 触发的任务不需要重建远端 job' }, 400);
+
+  let jobId;
+  try {
+    jobId = await pushJobToCron(
+      c.env,
+      { id, name: row.name, url: row.url, enabled: Boolean(row.enabled), timeout: row.timeout, schedule: JSON.parse(row.schedule_json || '{}') },
+      new URL(c.req.url).origin,
+    );
+  } catch (e) {
+    return c.json({ error: `重建失败：${e.message}` }, 502);
+  }
+  await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
+  return c.json({ success: true, jobId });
+});
+
+/** 删除远端孤儿任务（本站已无对应监控项） */
+app.delete('/api/cron/jobs/:jobId', requireAuth, async (c) => {
+  const jobId = Number(c.req.param('jobId'));
+  if (!jobId) return c.json({ error: '缺少 jobId' }, 400);
+  try {
+    await createClient(c.env).deleteJob(jobId);
+  } catch (e) {
+    if (e.status !== 404) return c.json({ error: e.message }, 502);
+  }
+  return c.json({ success: true });
+});
+
+/* ------------------------------------------------------------------ *
+ * 站点设置
+ * ------------------------------------------------------------------ */
+
+app.get('/api/settings', requireAuth, async (c) => {
+  return c.json({
+    showUrl: (await cfgGet(c.env, 'status_show_url', '1')) === '1',
+    cronApi: hasCronApi(c.env),
+  });
+});
+
+app.post('/api/settings', requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  if (typeof body?.showUrl === 'boolean') {
+    await cfgSet(c.env, 'status_show_url', body.showUrl ? '1' : '0');
+  }
+  return c.json({ success: true, showUrl: (await cfgGet(c.env, 'status_show_url', '1')) === '1' });
+});
+
+/** 记录一次检查 + 状态变化告警（cron-job.org / CF / 手动 共用） */
+async function handleResult(env, row, result, source) {
+  await recordCheck(env, row, result, source);
+
+  try {
+    const wasOk = row.last_ok === null || row.last_ok === undefined ? null : Boolean(row.last_ok);
+    const now = Date.now();
+    if (!result.ok && row.alert) {
+      if (now - (row.last_alert || 0) >= ALERT_COOLDOWN_MS) {
+        await env.DB.prepare('UPDATE monitors SET last_alert = ? WHERE id = ?').bind(now, row.id).run();
+        await sendTelegram(
+          env,
+          `🔴 <b>监控异常</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
+            `❌ ${result.status ? `HTTP ${result.status}` : '无响应'}${result.error ? ` · ${escapeHtml(result.error)}` : ''}\n` +
+            `⏱ ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
+        );
+      }
+    } else if (result.ok && wasOk === false) {
+      await sendTelegram(
+        env,
+        `🟢 <b>已恢复</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
+          `✅ HTTP ${result.status} · ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
+      );
+    }
+  } catch (e) {
+    console.error('alert failed', e?.message);
+  }
+}
+
+/** CF 触发：每分钟 tick 一次，把 cron 命中当前分钟的监控并发跑掉 */
+async function runCfChecks(env, at = new Date()) {
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM monitors WHERE trigger_mode = 'cf' AND enabled = 1 ORDER BY id",
+  ).all();
+  const due = (results || [])
+    .filter((row) => cronMatches(row.cron, at, row.timezone || DEFAULT_TZ))
+    .slice(0, CF_MAX_PER_TICK);
+  if (!due.length) return 0;
+
+  await Promise.all(
+    due.map(async (row) => {
+      try {
+        const result = await runCheck({
+          id: row.id,
+          url: row.url,
+          method: row.method,
+          timeout: row.timeout,
+          expect_status: row.expect_status,
+          keyword: row.keyword,
+        });
+        await handleResult(env, row, result, 'cloudflare');
+      } catch (e) {
+        console.error('cf check failed', row.id, e?.message);
+      }
+    }),
+  );
+  return due.length;
+}
+
+/** 自动同步：把远端已消失的 job 标记出来（不自动删本地，避免误删） */
+async function markMissingJobs(env) {
+  if (!hasCronApi(env)) return { skipped: 'no-api-key' };
+  const jobs = (await createClient(env).listJobs()).jobs || [];
+  const ids = new Set(jobs.map((j) => j.jobId));
+  const { results } = await env.DB.prepare(
+    "SELECT id, job_id FROM monitors WHERE trigger_mode = 'cronjob' AND job_id IS NOT NULL",
+  ).all();
+
+  const gone = results.filter((r) => !ids.has(r.job_id));
+  const alive = results.filter((r) => ids.has(r.job_id));
+  const stmts = [
+    ...gone.map((r) => env.DB.prepare('UPDATE monitors SET job_missing = 1 WHERE id = ?').bind(r.id)),
+    ...alive.map((r) => env.DB.prepare('UPDATE monitors SET job_missing = 0 WHERE id = ?').bind(r.id)),
+  ];
+  for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
+  return { missing: gone.length, ok: alive.length };
+}
 
 /* ------------------------------------------------------------------ *
  * 检查入口（cron-job.org 调用）
@@ -704,32 +972,7 @@ app.get('/api/hit', async (c) => {
   };
 
   const result = await runCheck(monitor);
-  await recordCheck(c.env, monitor, result, 'cron-job.org');
-
-  // 状态变化告警：失败按冷却时间推，恢复立刻推
-  try {
-    const wasOk = row.last_ok === null ? null : Boolean(row.last_ok);
-    const now = Date.now();
-    if (!result.ok && row.alert) {
-      if (now - (row.last_alert || 0) >= ALERT_COOLDOWN_MS) {
-        await c.env.DB.prepare('UPDATE monitors SET last_alert = ? WHERE id = ?').bind(now, id).run();
-        await sendTelegram(
-          c.env,
-          `🔴 <b>监控异常</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
-            `❌ ${result.status ? `HTTP ${result.status}` : '无响应'}${result.error ? ` · ${escapeHtml(result.error)}` : ''}\n` +
-            `⏱ ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
-        );
-      }
-    } else if (result.ok && wasOk === false) {
-      await sendTelegram(
-        c.env,
-        `🟢 <b>已恢复</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
-          `✅ HTTP ${result.status} · ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
-      );
-    }
-  } catch (e) {
-    console.error('alert failed', e?.message);
-  }
+  await handleResult(c.env, row, result, 'cron-job.org');
 
   // 永远返回 200：cron-job.org 连续失败会自动停用 job，告警交给本站
   return c.json({ ok: result.ok, status: result.status, duration: result.duration });
@@ -744,8 +987,9 @@ function escapeHtml(s) {
  * ------------------------------------------------------------------ */
 
 app.get('/api/status', async (c) => {
+  const showUrl = (await cfgGet(c.env, 'status_show_url', '1')) === '1';
   const { results } = await c.env.DB.prepare(
-    'SELECT id, name, url, enabled, last_ts, last_ok, last_status, last_duration, last_error FROM monitors ORDER BY id',
+    'SELECT id, name, url, cron, enabled, last_ts, last_ok, last_status, last_duration, last_error FROM monitors ORDER BY id',
   ).all();
   const stats = await loadStats(
     c.env.DB,
@@ -757,7 +1001,8 @@ app.get('/api/status', async (c) => {
     return {
       id: r.id,
       name: r.name,
-      url: r.url,
+      url: showUrl ? r.url : null,
+      cronText: describeCron(r.cron),
       enabled: Boolean(r.enabled),
       last: r.last_ts
         ? {
@@ -779,7 +1024,12 @@ app.get('/api/status', async (c) => {
   const down = monitors.filter((m) => m.enabled && m.last && m.last.ok === false).length;
   const paused = monitors.filter((m) => !m.enabled).length;
 
-  return c.json({ monitors, summary: { up, down, paused, total: monitors.length }, now: Date.now() });
+  return c.json({
+    monitors,
+    summary: { up, down, paused, total: monitors.length },
+    showUrl,
+    now: Date.now(),
+  });
 });
 
 app.get('/api/health', (c) => c.json({ ok: true, at: hkString() }));
@@ -788,11 +1038,17 @@ app.get('/api/health', (c) => c.json({ ok: true, at: hkString() }));
  * 静态资源
  * ------------------------------------------------------------------ */
 
-app.get('/status', (c) => {
+function serveIndex(c) {
   const url = new URL(c.req.url);
   url.pathname = '/index.html';
   return c.env.ASSETS.fetch(new Request(url.toString(), { headers: c.req.raw.headers }));
-});
+}
+
+// 路径路由：状态页 / 登录页 / 管理页都交给前端 SPA 处理
+app.get('/', serveIndex);
+app.get('/status', serveIndex);
+app.get('/login', serveIndex);
+app.get('/admin', serveIndex);
 
 app.get('*', (c) => {
   if (c.env.ASSETS) return c.env.ASSETS.fetch(c.req.raw);
@@ -800,6 +1056,11 @@ app.get('*', (c) => {
 });
 
 app.notFound((c) => c.json({ error: 'Not Found' }, 404));
+
+app.onError((err, c) => {
+  console.error('unhandled error:', err?.stack || err?.message || err);
+  return c.json({ error: 'Internal Server Error' }, 500);
+});
 
 /* ------------------------------------------------------------------ *
  * 入口
@@ -813,8 +1074,21 @@ export default {
 
   async scheduled(controller, env, ctx) {
     await ensureSchema(env).catch(() => {});
-    ctx.waitUntil(cleanupChecks(env.DB).catch((e) => console.error('cleanup failed', e?.message)));
+    const at = new Date(controller.scheduledTime || Date.now());
+
+    // 每分钟：跑所有命中当前分钟的 CF 触发任务
+    ctx.waitUntil(runCfChecks(env, at).catch((e) => console.error('cf checks failed', e?.message)));
+
+    // 每天 03:00：自动核对 cron-job.org 上的任务是否还在
+    if (cronMatches(SYNC_CRON, at, DEFAULT_TZ)) {
+      ctx.waitUntil(markMissingJobs(env).catch((e) => console.error('auto sync failed', e?.message)));
+    }
+
+    // 每天 04:00：清理 90 天前的检查记录
+    if (cronMatches(CLEANUP_CRON, at, DEFAULT_TZ)) {
+      ctx.waitUntil(cleanupChecks(env.DB).catch((e) => console.error('cleanup failed', e?.message)));
+    }
   },
 };
 
-export const __testing = { describeCron, stringifyCron, buildSchedule, hkString };
+export const __testing = { describeCron, stringifyCron, buildSchedule, cronMatches, hkString };

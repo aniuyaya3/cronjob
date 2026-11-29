@@ -23,9 +23,9 @@ binding = "DB"
 database_name = "REPLACE_ME"
 database_id = "REPLACE_ME_UUID"
 
-# 只用来每天清理过期检查记录，真正的调度在 cron-job.org
+# 每分钟 tick：CF 触发的任务在这一层调度；03:00 自动同步、04:00 清理也在其中
 [triggers]
-crons = ["0 4 * * *"]
+crons = ["* * * * *"]
 
 [vars]
 ADMIN_USERNAME = "admin"

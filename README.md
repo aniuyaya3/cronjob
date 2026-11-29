@@ -2,7 +2,7 @@
 
 一个跑在 Cloudflare Workers 上的轻量站点可用性监控：uptime-kuma 风格的心跳条和在线率，**零成本、零服务器**。
 
-调度交给 [cron-job.org](https://cron-job.org) 的 REST API（每个监控项独立 cron，时间自己定），抓取和记录由 Worker 完成，数据存在 D1，前端是 Worker 里的静态页。
+调度有两种方式，每个监控项自己选：**Cloudflare 内置 Cron**（Worker 每分钟 tick，命中各监控的 cron 才执行）或 **[cron-job.org](https://cron-job.org) 外部调度**（每个任务独立 job，可在它后台看执行日志）。抓取和记录都由 Worker 完成，数据存在 D1，前端是 Worker 里的静态页。
 
 ---
 
@@ -12,8 +12,10 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 | 方案 | 结果 |
 | --- | --- |
-| Workers Cron Trigger | 只能用 wrangler.toml 里写死的表达式，用户没法在网页上改频率 |
-| 外部 ping 服务（cron-job.org） | ✅ 每个任务独立 cron、可在 UI 里改、有失败重试和日志 |
+| Workers Cron Trigger | 表达式写死在 wrangler.toml，但**每分钟 tick 一次 + 内部按各监控的 cron 命中派发**，就等于支持任意频率了 —— 这是「CF 定时」模式 |
+| 外部 ping 服务（cron-job.org） | 每个任务独立 job、有执行日志和失败重试，任务列表可在它后台核对 —— 这是「cron-job.org」模式 |
+
+两种模式共用同一套抓取、统计、告警逻辑，区别只在于「谁按时叫醒 Worker」。默认用 cron-job.org；不想依赖第三方、或者任务很多时用 CF 定时（每分钟 1 次 tick，一天 1440 次请求，占免费额度 1.4%）。
 
 代价是 cron-job.org 会看到我们的回调地址 —— 但它**看不到被监控的站点**：它只请求 `https://你的worker/api/hit?id=3&k=<签名>`，真正的目标 URL 只存在 D1 里。`k` 是 `HMAC(SESSION_SECRET, "hit.<id>")`，猜不出来；换掉 `SESSION_SECRET` 全部失效。
 
@@ -23,14 +25,16 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 ## 配额与消耗
 
-### 两套定时任务的分工
+### 定时任务的分工
 
-| | 谁 | 干什么 | 在哪看 |
+| 谁 | 频率 | 干什么 | 在哪看 |
 | --- | --- | --- | --- |
-| CF Cron Trigger | Cloudflare | 每天 04:00 UTC 删 90 天前的检查记录，**不抓站** | CF 控制台 → Workers → 你的 Worker → Settings → Cron Triggers |
-| cron-job.org | 外部 | 真正调度检查，每个监控项一个 job，标题 `[uptime] 名称`，URL 指向 `/api/hit` | cron-job.org 控制台 → Cronjobs |
+| CF Cron Trigger | 每分钟 | ① 派发 `trigger=cf` 的监控（cron 命中当前分钟才抓）② 03:00 自动核对 cron-job.org ③ 04:00 清理 90 天前记录 | CF 控制台 → Workers → 你的 Worker → Settings → Cron Triggers |
+| cron-job.org | 各监控自己的 cron | 派发 `trigger=cronjob` 的监控，每个一项 job，标题 `[uptime] 名称`，URL 指向 `/api/hit` | cron-job.org 控制台 → Cronjobs |
 
-两者不重叠：CF 只清理，cron-job.org 只调度。不需要自动清理的话，把 `wrangler.toml` 里的 `[triggers]` 整段删掉即可，其他功能不受影响。
+两条链路互不重叠：一个监控项只属于其中一种触发方式。切换触发方式时会自动清理另一种的残留（切到 CF 会删掉远端 job，切回 cron-job.org 会新建 job），不会出现同一个站被两边各跑一遍。
+
+`[triggers]` 这一条 `"* * * * *"` 是 CF 定时的基础设施，删了 CF 定时任务就不跑了；只用 cron-job.org 的话可以整段删掉，其他功能不受影响（清理和自动同步也会一起停）。
 
 ### cron-job.org API（调度侧）
 
@@ -63,7 +67,12 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 - 状态页（公开）：30 天心跳条、24h / 7d / 30d 在线率、平均响应时间、最近检查
 - 管理页（登录后）：增删改监控项、暂停/启用、立即测试、cron 表达式预设
-- 每个监控项自动在 cron-job.org 建/改/删 job，本地与远端保持一致
+- **两种触发方式**：Cloudflare 内置定时 / cron-job.org 外部调度，逐项可选，列表上有徽章区分
+- **双向同步**：页面上删 = 远端删；远端删了 = 同步时标记「远端任务已消失」，一键重建。每天 03:00 还会自动核对一次
+- **导入外部任务**：cron-job.org 上已有的任务可以一键纳管，导入时自动把它改成经本站 `/api/hit` 检查
+- **状态页可隐藏目标域名**：设置里关掉后，公开页面只显示名称和状态，不暴露监控地址
+- 路径路由：`/` 状态页、`/login` 登录、`/admin` 控制台，状态页不再放登录按钮
+- 深色 / 浅色主题，跟随系统或手动切换（存 localStorage）
 - 期望状态码（`2xx` / `200` / `200-299` / `2xx,3xx`）、内容关键字校验、超时设置
 - 故障推送 Telegram（10 分钟冷却），恢复时立刻再推一条
 - 检查记录保留 90 天，每天由 Cron Trigger 自动清理
@@ -118,7 +127,7 @@ npx wrangler secret put CRONJOB_API_KEY     # 第 1 步复制的 key
 npx wrangler deploy
 ```
 
-打开 `https://<worker>.<你的子域>.workers.dev`，点右上角「登录」，用 `admin` + 你设的密码进去，新建第一个监控。
+打开 `https://<worker>.<你的子域>.workers.dev` 看状态页，进 `https://<worker>.<你的子域>.workers.dev/login` 登录（用户名 `admin` + 你设的密码），新建第一个监控。
 
 ### 6. 自检
 
@@ -127,14 +136,16 @@ sh scripts/preflight.sh          # 检查配置是否填全
 npx wrangler tail                # 看实时日志
 ```
 
-管理页点「同步检查」可以核对本地 job 与 cron-job.org 是否一致（消耗 1 次 API 配额）。
+管理页点「同步 cron-job.org」可以核对本地与远端是否一致（消耗 1 次 API 配额），缺失的能一键重建，外部任务能一键导入。
 
 ---
 
 ## 页面
 
-- `/` 状态页：所有监控项的心跳条，鼠标悬停看当天成功率
-- `#/admin` 管理页：需要登录
+- `/` 状态页：所有监控项的心跳条，鼠标悬停看当天成功率。**没有登录按钮**，管理入口是独立路径
+- `/login` 登录页：登录后跳 `/admin`
+- `/admin` 控制台：需要登录，未登录会跳 `/login`；右上角可切回状态页或退出
+- 右上角太阳/月亮图标切换明暗主题
 
 心跳条颜色：绿=当天全部正常，黄=部分失败，红=全挂，深灰=没数据。
 
@@ -148,8 +159,8 @@ npx wrangler tail                # 看实时日志
 | `POST` | `/api/login` | 登录，下发 `aas_session` cookie |
 | `POST` | `/api/logout` | 登出 |
 | `GET` | `/api/monitors` | 监控项列表 + 统计（需登录） |
-| `POST` | `/api/monitors` | 新建（同时在 cron-job.org 建 job） |
-| `PUT` | `/api/monitors/:id` | 编辑（同步远端 job） |
+| `POST` | `/api/monitors` | 新建（`trigger=cf` 时不碰 cron-job.org，否则建 job） |
+| `PUT` | `/api/monitors/:id` | 编辑（切换触发方式时自动建/删远端 job） |
 | `POST` | `/api/monitors/:id/toggle` | 暂停 / 启用 |
 | `POST` | `/api/monitors/:id/test` | 立即检查一次（来源记为 `manual`，会计入统计） |
 | `DELETE` | `/api/monitors/:id` | 删除（同时删远端 job 和历史） |
@@ -157,7 +168,12 @@ npx wrangler tail                # 看实时日志
 | `GET` | `/api/hit?id=&k=` | **cron-job.org 回调**，验签后抓取并落库 |
 | `GET` | `/api/migrate/legacy` | 查看 1.x 旧数据待迁移数量 |
 | `POST` | `/api/migrate/legacy` | 把旧 `urls` 表导入成监控项（幂等） |
-| `POST` | `/api/cron/sync` | 拉远端 job 列表核对一致性 |
+| `GET` | `/api/settings` | 读取站点设置（需登录） |
+| `POST` | `/api/settings` | 保存设置，目前是 `showUrl`（状态页是否显示域名） |
+| `POST` | `/api/cron/sync` | 双向核对：标记远端已删除的任务、列出孤儿和外部任务 |
+| `POST` | `/api/cron/import` | 把远端外部任务导入成本站监控（会改成经 `/api/hit`） |
+| `DELETE` | `/api/cron/jobs/:jobId` | 删除远端孤儿任务 |
+| `POST` | `/api/monitors/:id/rebuild` | 远端 job 被删后重建（保留本地历史） |
 | `GET` | `/api/health` | 存活探针 |
 
 `/api/hit` 永远返回 200（抓取失败也返回 200，用 `ok:false` 表达）—— cron-job.org 连续失败会自动停用 job，告警交给本站更可控。
@@ -188,7 +204,7 @@ npm run test:e2e  # 29 项：真 workerd + 真 D1 + 假 cron-job.org + 假靶站
 
 `monitors` 监控项（含 `job_id` 对应 cron-job.org 的任务）、`checks` 每次检查一行、`config` 登录锁定计数等杂项。
 
-清理：`DELETE FROM checks WHERE ts < now - 90天`，每天 04:00 UTC 由 Cron Trigger 执行。
+清理：`DELETE FROM checks WHERE ts < now - 90天`，每天 04:00（Asia/Shanghai）由 Cron Trigger 执行。
 
 ---
 
@@ -227,6 +243,9 @@ DROP TABLE IF EXISTS logs;
 
 **deploy 之后多出一个新 Worker？**
 `wrangler.toml` 的 `name` 必须和线上已有的名字一致，否则 deploy 会新建。
+
+**老库缺 `trigger_mode` 列？**
+不用管，Worker 启动时会用 `PRAGMA table_info` 检查并自动 `ALTER TABLE` 补上。
 
 **`no such table: monitors`？**
 旧版本部署过、表结构还是老的。跑一次 `npx wrangler d1 execute cron --remote --file=schema.sql`，或者随便访问一次首页让自动建表跑起来。

@@ -197,3 +197,50 @@ export function buildSchedule(expr, timezone) {
   const schedule = parseCron(expr, timezone || 'Asia/Shanghai');
   return { schedule, cron: stringifyCron(schedule), description: describeCron(expr) };
 }
+
+/**
+ * 判断某个时刻（按指定时区）是否命中 5 段 cron。
+ * 给 Worker 内部 Cron Trigger 用：每分钟 tick 一次，命中才跑。
+ */
+export function cronMatches(expr, date = new Date(), timezone = 'Asia/Shanghai') {
+  let schedule;
+  try {
+    schedule = parseCron(expr, timezone);
+  } catch {
+    return false;
+  }
+
+  const WD = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  let parts;
+  try {
+    parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour12: false,
+      minute: '2-digit',
+      hour: '2-digit',
+      day: '2-digit',
+      month: '2-digit',
+      weekday: 'short',
+    }).formatToParts(date);
+  } catch {
+    return false;
+  }
+
+  const get = (t) => parts.find((p) => p.type === t)?.value;
+  const minute = Number(get('minute'));
+  const hour = Number(get('hour')) % 24;
+  const mday = Number(get('day'));
+  const month = Number(get('month'));
+  const wday = WD[get('weekday')];
+
+  if (wday === undefined) return false;
+
+  const hit = (arr, v) => !Array.isArray(arr) || arr.length === 0 || arr[0] === -1 || arr.includes(v);
+  return (
+    hit(schedule.minutes, minute) &&
+    hit(schedule.hours, hour) &&
+    hit(schedule.mdays, mday) &&
+    hit(schedule.months, month) &&
+    hit(schedule.wdays, wday)
+  );
+}

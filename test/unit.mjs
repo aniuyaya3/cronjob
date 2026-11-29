@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 
-import { parseCron, stringifyCron, describeCron, buildSchedule, CronError } from '../src/schedule.js';
+import { parseCron, stringifyCron, describeCron, buildSchedule, cronMatches, CronError } from '../src/schedule.js';
 import { buildJobPayload, hasCronApi, createClient } from '../src/cronapi.js';
 import { matchExpectStatus } from '../src/check.js';
 import { legacyTypeToCron, legacyTypeLabel } from '../src/legacy.js';
@@ -266,6 +266,44 @@ t('uptime 百分比保留两位', async () => {
   assert.equal(pct(1, 1), 100);
   assert.equal(pct(2, 3), 66.67);
   assert.equal(pct(0, 5), 0);
+});
+
+console.log('\nCF 定时命中判断（cronMatches）');
+
+t('每分钟：任意时刻都命中', () => {
+  assert.equal(cronMatches('* * * * *', new Date('2026-11-29T13:07:00Z'), 'Asia/Shanghai'), true);
+});
+
+t('每天 8 点（上海）：08:00 命中，08:01 不命中', () => {
+  // 上海 08:00 = UTC 00:00
+  assert.equal(cronMatches('0 8 * * *', new Date('2026-11-29T00:00:00Z'), 'Asia/Shanghai'), true);
+  assert.equal(cronMatches('0 8 * * *', new Date('2026-11-29T00:01:00Z'), 'Asia/Shanghai'), false);
+  // 同一个 UTC 时刻，在 UTC 时区是 0 点，不该命中
+  assert.equal(cronMatches('0 8 * * *', new Date('2026-11-29T00:00:00Z'), 'UTC'), false);
+});
+
+t('每 5 分钟：5/10 命中，6 不命中', () => {
+  const at = (m) => cronMatches('*/5 * * * *', new Date(`2026-11-29T13:${String(m).padStart(2, '0')}:00Z`), 'UTC');
+  assert.equal(at(5), true);
+  assert.equal(at(10), true);
+  assert.equal(at(6), false);
+});
+
+t('限定小时：*/10 1-6 点', () => {
+  const at = (h, m) => cronMatches('*/10 1-6 * * *', new Date(`2026-11-29T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`), 'UTC');
+  assert.equal(at(3, 20), true);
+  assert.equal(at(9, 20), false);
+});
+
+t('星期字段按目标时区计算', () => {
+  // 2026-11-30 是周一；上海 09:00 = UTC 01:00
+  assert.equal(cronMatches('0 9 * * 1', new Date('2026-11-30T01:00:00Z'), 'Asia/Shanghai'), true);
+  assert.equal(cronMatches('0 9 * * 2', new Date('2026-11-30T01:00:00Z'), 'Asia/Shanghai'), false);
+});
+
+t('非法表达式返回 false 而不抛错', () => {
+  assert.equal(cronMatches('bad cron', new Date(), 'Asia/Shanghai'), false);
+  assert.equal(cronMatches('99 * * * *', new Date(), 'Asia/Shanghai'), false);
 });
 
 console.log(`\n结果: 通过 ${pass}, 失败 ${failed}`);

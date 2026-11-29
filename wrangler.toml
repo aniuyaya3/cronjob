@@ -14,9 +14,9 @@ binding = "DB"
 database_name = "cron"
 database_id = "f68f64f6-cbd5-415d-adae-e91fce86cbfe"
 
-# 只用于每天清理 90 天前的检查记录；真正的调度在 cron-job.org
+# 每分钟 tick：CF 触发的任务在这一层调度；03:00 自动同步、04:00 清理也在其中
 [triggers]
-crons = ["0 4 * * *"]
+crons = ["* * * * *"]
 
 [vars]
 ADMIN_USERNAME = "admin"

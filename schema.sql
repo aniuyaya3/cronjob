@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS monitors (
   keyword       TEXT,
   enabled       INTEGER NOT NULL DEFAULT 1,
   alert         INTEGER NOT NULL DEFAULT 1,
+  trigger_mode  TEXT    NOT NULL DEFAULT 'cronjob',
+  job_missing   INTEGER NOT NULL DEFAULT 0,
   job_id        INTEGER,
   last_ts       INTEGER NOT NULL DEFAULT 0,
   last_ok       INTEGER,

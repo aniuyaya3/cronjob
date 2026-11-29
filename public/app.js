@@ -1,580 +1,845 @@
-/* 站点监控前端：纯原生 JS，无构建步骤 */
+/* ============================================================
+   站点监控 · 前端
+   路径路由：/ 状态页 · /login 登录 · /admin 控制台
+   ============================================================ */
 
-const state = {
-  authed: false,
-  view: 'status',
-  status: null,
-  monitors: [],
-  cronApi: false,
-  origin: '',
-  editing: null,
-  timer: null,
-  busy: false,
+const app = document.getElementById('app');
+let refreshTimer = null;
+
+
+/* ---------------- 图标（内联 SVG，避免 emoji 字体缺失） ---------------- */
+
+const SVG = (d, size = 16, extra = '') =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ${extra}>${d}</svg>`;
+
+const ICON = {
+  logo: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h3l2.5-6 3.5 12 3-8 2 2h4"/></svg>`,
+  sun: `<svg class="ico-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>`,
+  moon: `<svg class="ico-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>`,
+  bolt: `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 10-12h-7l1-8z"/></svg>`,
+  clock: `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
+  check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`,
+  alert: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 9v5M12 17.5v.5"/></svg>`,
+  radar: `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6-6"/></svg>`,
 };
 
-const $ = (sel, root = document) => root.querySelector(sel);
-const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+/* ---------------- 小工具 ---------------- */
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-}
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    credentials: 'same-origin',
-    headers: opts.body ? { 'Content-Type': 'application/json' } : {},
-    ...opts,
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  let data = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  if (res.status === 401) {
-    state.authed = false;
-    renderAuthBtn();
-  }
-  if (!res.ok) throw new Error(data?.error || `请求失败 (${res.status})`);
-  return data;
-}
-
-let toastTimer = null;
-function toast(msg, type = '') {
-  const el = $('#toast');
-  el.textContent = msg;
-  el.className = 'toast show ' + type;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.className = 'toast ' + type), 3600);
-}
-
-/* ---------------- 格式化 ---------------- */
+const pad = (n) => String(n).padStart(2, '0');
 
 function fmtAgo(ts) {
-  if (!ts) return '从未';
-  const d = Math.max(0, Date.now() - ts);
-  if (d < 60e3) return `${Math.floor(d / 1000)} 秒前`;
-  if (d < 3600e3) return `${Math.floor(d / 60e3)} 分钟前`;
-  if (d < 86400e3) return `${Math.floor(d / 3600e3)} 小时前`;
-  return `${Math.floor(d / 86400e3)} 天前`;
+  if (!ts) return '—';
+  const diff = Math.floor((Date.now() - ts) / 1000);
+  if (diff < 5) return '刚刚';
+  if (diff < 60) return `${diff} 秒前`;
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+}
+
+function dayLabel(day) {
+  const d = new Date(day * 86400000 - 8 * 3600000);
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
 function fmtClock(ts) {
   if (!ts) return '—';
   const d = new Date(ts);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function fmtMs(v) {
-  if (v === null || v === undefined) return '—';
-  return v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v} ms`;
+const fmtPct = (n) => (n === null || n === undefined ? '—' : `${Number(n).toFixed(2)}%`);
+const fmtMs = (n) => (n === null || n === undefined ? '—' : `${Math.round(n)} ms`);
+
+function cronText(expr) {
+  const raw = String(expr || '').trim();
+  const p = raw.split(/\s+/);
+  if (p.length !== 5) return '表达式无效';
+  const [mi, ho, dom, mon, dow] = p;
+  if (raw === '* * * * *') return '每分钟';
+  let m = /^\*\/(\d+)$/.exec(mi);
+  if (m && ho === '*' && dom === '*' && mon === '*' && dow === '*') return `每 ${m[1]} 分钟`;
+  m = /^\*\/(\d+)$/.exec(ho);
+  if (mi === '0' && m && dom === '*' && mon === '*' && dow === '*') return `每 ${m[1]} 小时`;
+  if (/^\d+$/.test(mi) && /^\d+$/.test(ho) && dom === '*' && mon === '*' && dow === '*') {
+    return `每天 ${pad(ho)}:${pad(mi)}`;
+  }
+  if (/^\d+$/.test(mi) && ho === '*' && dom === '*' && mon === '*' && dow === '*') return `每小时第 ${mi} 分`;
+  return raw;
 }
 
-function fmtPct(v) {
-  if (v === null || v === undefined) return '—';
-  return `${v.toFixed(v >= 99.95 || v === 100 ? 0 : 2)}%`;
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    method: opts.method || 'GET',
+    headers: { ...(opts.body ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers || {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const err = new Error(data?.error || `请求失败（${res.status}）`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
 }
 
-function uptimeTone(v) {
-  if (v === null || v === undefined) return '';
-  if (v >= 99.5) return 'color:var(--green)';
-  if (v >= 95) return 'color:var(--amber)';
-  return 'color:var(--red)';
+function toast(msg, type = 'ok') {
+  const wrap = document.getElementById('toasts');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transform = 'translateY(6px)';
+    setTimeout(() => el.remove(), 220);
+  }, 3200);
 }
 
-/* ---------------- 认证按钮 ---------------- */
+/* ---------------- 路由 ---------------- */
 
-function renderAuthBtn() {
-  const btn = $('#authBtn');
-  btn.style.display = 'inline-block';
-  if (state.authed) {
-    btn.textContent = '退出';
-    btn.onclick = async () => {
-      await api('/api/logout', { method: 'POST' });
-      state.authed = false;
-      renderAuthBtn();
-      route();
-    };
-  } else {
-    btn.textContent = '登录';
-    btn.onclick = () => {
-      if (location.hash !== '#/admin') location.hash = '#/admin';
-      else route();
-    };
+function currentPath() {
+  const p = location.pathname.replace(/\/+$/, '');
+  return p || '/';
+}
+
+function navigate(href, replace = false) {
+  if (replace) history.replaceState({}, '', href);
+  else history.pushState({}, '', href);
+  route();
+}
+
+function route() {
+  stopRefresh();
+  const p = currentPath();
+  if (p === '/login') return renderLogin();
+  if (p === '/admin') return renderAdmin();
+  return renderStatus();
+}
+
+function stopRefresh() {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
   }
 }
 
-/* ---------------- 状态页 ---------------- */
+window.addEventListener('popstate', route);
 
-function beatClass(b) {
-  if (!b.total) return 'blank';
-  if (b.ok === b.total) return 'good';
-  if (b.ok === 0) return 'bad';
-  return 'partial';
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a[data-link]');
+  if (a) {
+    e.preventDefault();
+    navigate(a.getAttribute('href'));
+  }
+});
+
+/* ---------------- 主题 ---------------- */
+
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem('aas-theme', next);
+  } catch {
+    /* ignore */
+  }
 }
 
-function renderBeats(beats) {
-  if (!beats || !beats.length) return '<div class="beats"></div>';
-  return (
-    '<div class="beats">' +
-    beats
-      .map((b) => {
-        const d = new Date(b.day * 86400e3);
-        const label = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
-        const tip = b.total
-          ? `${label} · ${b.ok}/${b.total} 正常 · 平均 ${fmtMs(b.avgMs)}`
-          : `${label} · 无数据`;
-        return `<div class="beat ${beatClass(b)}" title="${esc(tip)}"></div>`;
-      })
-      .join('') +
-    '</div>'
-  );
+/* ---------------- 通用顶栏 ---------------- */
+
+function topbar({ admin = false } = {}) {
+  return `<header class="topbar"><div class="topbar-inner">
+    <a class="brand" href="/" data-link><span class="logo">${ICON.logo}</span>站点监控 <small>uptime</small></a>
+    <div class="spacer"></div>
+    ${admin ? '<a class="btn ghost sm" href="/" data-link>状态页</a>' : ''}
+    ${admin ? '<button class="btn ghost sm" data-action="logout">退出</button>' : ''}
+    <button class="btn ghost icon sm" data-action="theme" title="切换明暗主题" aria-label="切换明暗主题">${ICON.sun}${ICON.moon}</button>
+  </div></header>`;
 }
 
-function renderStatusCard(m) {
-  const last = m.last;
-  const cls = !m.enabled ? 'paused' : last ? (last.ok ? 'up' : 'down') : 'unknown';
-  const dotCls = !m.enabled ? 'unknown' : last ? (last.ok ? 'up' : 'down') : 'unknown';
-  const u = m.uptime || {};
-
-  const statusText = !m.enabled
-    ? '已暂停'
-    : !last
-      ? '等待首次检查'
-      : last.ok
-        ? `正常 · ${fmtMs(last.duration)}`
-        : `故障${last.status ? ` · HTTP ${last.status}` : ''}${last.error ? ` · ${last.error}` : ''}`;
-
-  return `
-  <div class="card ${cls}">
-    <div class="card-head">
-      <span class="status-dot ${dotCls}"></span>
-      <span class="card-name">${esc(m.name)}</span>
-      <span class="card-url" title="${esc(m.url)}">${esc(m.url)}</span>
-    </div>
-    <div class="card-body">
-      <div>
-        <div class="big-uptime" style="${uptimeTone(u.h24)}">${fmtPct(u.h24)}<small>24 小时在线率</small></div>
-      </div>
-      <div>
-        ${renderBeats(m.heartbeat)}
-        <div class="metrics">
-          <span class="metric">7 天 <b style="${uptimeTone(u.d7)}">${fmtPct(u.d7)}</b></span>
-          <span class="metric">30 天 <b style="${uptimeTone(u.d30)}">${fmtPct(u.d30)}</b></span>
-          <span class="metric">平均响应 <b>${fmtMs(m.avgMs?.h24)}</b></span>
-          <span class="metric">24h 检查 <b>${m.total?.h24 ?? 0}</b> 次</span>
-        </div>
-      </div>
-    </div>
-    <div class="card-foot">
-      <span>${esc(statusText)}</span>
-      <span>最近检查 ${fmtAgo(last?.ts)}</span>
-      ${last?.ts ? `<span>${fmtClock(last.ts)}</span>` : ''}
-    </div>
-  </div>`;
-}
+/* ============================================================
+   状态页
+   ============================================================ */
 
 async function renderStatus() {
-  const view = $('#view');
-  view.innerHTML = '<div class="loading">加载中…</div>';
-  try {
-    const data = await api('/api/status');
-    state.status = data;
-    renderSummary(data.summary);
+  app.innerHTML = `
+    ${topbar()}
+    <div class="wrap page">
+      <div class="hero">
+        <div>
+          <h1>服务状态</h1>
+          <p>实时可用性概览 · 每 30 秒自动刷新</p>
+        </div>
+        <div class="stamp"><span class="live-dot"></span><span id="stamp">连接中…</span></div>
+      </div>
+      <div id="content"><div class="loading"><span class="spinner"></span>加载中…</div></div>
+      <div class="foot">Cloudflare Workers · D1 · <a href="/login" data-link style="color:var(--muted)">管理</a></div>
+    </div>`;
 
-    if (!data.monitors.length) {
-      view.innerHTML = `<div class="empty-state"><div class="big">📡</div>还没有监控项<br/><br/><button onclick="location.hash='#/admin'">去添加</button></div>`;
-      return;
-    }
-    view.innerHTML = `<div class="cards">${data.monitors.map(renderStatusCard).join('')}</div>`;
-  } catch (e) {
-    view.innerHTML = `<div class="empty-state">加载失败：${esc(e.message)}</div>`;
-  }
+  await paintStatus();
+  refreshTimer = setInterval(() => {
+    if (document.visibilityState === 'visible' && currentPath() === '/') paintStatus(true);
+  }, 30000);
 }
 
-function renderSummary(s) {
-  if (!s) {
-    $('#summary').innerHTML = '';
+async function paintStatus(silent = false) {
+  let data;
+  try {
+    data = await api('/api/status');
+  } catch (e) {
+    const box = document.getElementById('content');
+    if (box) box.innerHTML = `<div class="empty"><div class="big">${ICON.alert}</div>加载失败：${esc(e.message)}</div>`;
     return;
   }
-  $('#summary').innerHTML = `
-    <span class="pill up"><span class="n">${s.up}</span> 正常</span>
-    ${s.down ? `<span class="pill down"><span class="n">${s.down}</span> 故障</span>` : ''}
-    ${s.paused ? `<span class="pill paused"><span class="n">${s.paused}</span> 暂停</span>` : ''}`;
+
+  const stamp = document.getElementById('stamp');
+  if (stamp) stamp.textContent = `更新于 ${fmtClock(data.now)}`;
+
+  const s = data.summary || { up: 0, down: 0, paused: 0, total: 0 };
+  const allOk = s.down === 0;
+
+  const banner =
+    s.total === 0
+      ? `<div class="banner ok"><div class="ico">${ICON.radar}</div>还没有监控项<span class="note">登录后在控制台添加</span></div>`
+      : allOk
+        ? `<div class="banner ok"><div class="ico">${ICON.check}</div>所有服务运行正常<span class="note">${s.up} / ${s.total} 在线</span></div>`
+        : `<div class="banner bad"><div class="ico">${ICON.alert}</div>${s.down} 个服务异常<span class="note">${s.up} / ${s.total} 在线</span></div>`;
+
+  const cards = (data.monitors || []).map((m) => monitorCard(m)).join('');
+
+  const html = `
+    <div class="summary-grid">
+      <div class="card stat"><div class="k">在线</div><div class="v ok">${s.up}</div><div class="sub">正在正常响应</div></div>
+      <div class="card stat"><div class="k">异常</div><div class="v ${s.down ? 'bad' : ''}">${s.down}</div><div class="sub">最近一次检查失败</div></div>
+      <div class="card stat"><div class="k">暂停</div><div class="v warn">${s.paused}</div><div class="sub">已停止调度</div></div>
+      <div class="card stat"><div class="k">总计</div><div class="v">${s.total}</div><div class="sub">监控项</div></div>
+    </div>
+    ${banner}
+    <div class="mon-list">${cards || '<div class="card empty"><div class="big">${ICON.radar}</div>暂无监控项</div>'}</div>`;
+
+  const box = document.getElementById('content');
+  if (box) box.innerHTML = html;
+  if (!silent) window.scrollTo({ top: 0 });
 }
 
-/* ---------------- 登录 ---------------- */
+function monitorCard(m) {
+  const last = m.last;
+  const state = !m.enabled
+    ? ['muted', '已暂停']
+    : !last
+      ? ['muted', '待检查']
+      : last.ok
+        ? ['ok', '正常']
+        : ['bad', '异常'];
 
-function renderLogin() {
-  const view = $('#view');
-  view.innerHTML = `
-  <div class="login-box">
-    <h2>管理员登录</h2>
-    <p>登录后可添加、编辑、删除监控项</p>
-    <div class="field"><label>用户名</label><input id="lg-user" autocomplete="username" value="admin" /></div>
-    <div class="field"><label>密码</label><input id="lg-pass" type="password" autocomplete="current-password" /></div>
-    <button class="primary" style="width:100%" id="lg-btn">登录</button>
-  </div>`;
+  const beat = (m.heartbeat || [])
+    .map((b) => {
+      if (!b.total) return `<span title="${dayLabel(b.day)} · 无数据"></span>`;
+      const pct = (b.ok / b.total) * 100;
+      const cls = pct >= 99 ? 'ok' : pct >= 90 ? 'partial' : 'bad';
+      return `<span class="${cls}" title="${dayLabel(b.day)} · ${pct.toFixed(1)}% · ${b.avgMs ?? '—'}ms · ${b.total} 次"></span>`;
+    })
+    .join('');
 
-  const submit = async () => {
-    const btn = $('#lg-btn');
+  const up = m.uptime || {};
+
+  return `<article class="card mon">
+    <div class="mon-head">
+      <div>
+        <div class="mon-name">${esc(m.name)}</div>
+        ${m.url ? `<div class="mon-url">${esc(m.url)}</div>` : ''}
+      </div>
+      <div class="right">
+        <span class="pill ${state[0]}"><i></i>${state[1]}</span>
+      </div>
+    </div>
+    <div class="mon-metrics">
+      <div class="metric"><div class="k">24 小时</div><div class="v">${fmtPct(up.h24)}</div></div>
+      <div class="metric"><div class="k">7 天</div><div class="v">${fmtPct(up.d7)}</div></div>
+      <div class="metric"><div class="k">30 天</div><div class="v">${fmtPct(up.d30)}</div></div>
+      <div class="metric"><div class="k">响应</div><div class="v">${fmtMs(m.avgMs?.h24 ?? last?.duration)}</div></div>
+    </div>
+    <div class="beat">${beat}</div>
+    <div class="mon-foot">
+      <span>最近检查 ${last ? fmtAgo(last.ts) : '—'}</span>
+      <span class="sep">·</span>
+      <span>${esc(m.cronText || cronText(m.cron))}</span>
+      ${last?.status ? `<span class="sep">·</span><span>HTTP ${last.status}</span>` : ''}
+    </div>
+  </article>`;
+}
+
+/* ============================================================
+   登录页
+   ============================================================ */
+
+async function renderLogin() {
+  let session = { authenticated: false };
+  try {
+    session = await api('/api/session');
+  } catch {
+    /* ignore */
+  }
+  if (session.authenticated) return navigate('/admin', true);
+
+  app.innerHTML = `
+    <div class="login-wrap">
+      <div class="card login-card">
+        <div class="logo-lg">${ICON.logo}</div>
+        <h2>登录控制台</h2>
+        <div class="sub">管理监控项、触发方式与站点设置</div>
+        <form id="loginForm" class="form" autocomplete="on">
+          <div class="field">
+            <label for="u">用户名</label>
+            <input id="u" name="username" autocomplete="username" value="admin" required />
+          </div>
+          <div class="field">
+            <label for="p">密码</label>
+            <input id="p" name="password" type="password" autocomplete="current-password" required />
+          </div>
+          <div id="loginErr" style="color:var(--bad);font-size:12.5px;min-height:16px"></div>
+          <button class="btn primary" type="submit">登录</button>
+        </form>
+        <a class="back" href="/" data-link>← 返回状态页</a>
+      </div>
+      <button class="btn ghost icon sm" data-action="theme" title="切换明暗主题" aria-label="切换明暗主题"
+        style="position:fixed;top:18px;right:18px">${ICON.sun}${ICON.moon}</button>
+    </div>`;
+
+  const form = document.getElementById('loginForm');
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = form.querySelector('button');
+    const err = document.getElementById('loginErr');
+    err.textContent = '';
     btn.disabled = true;
     btn.textContent = '登录中…';
     try {
       await api('/api/login', {
         method: 'POST',
-        body: { username: $('#lg-user').value.trim(), password: $('#lg-pass').value },
+        body: { username: form.username.value.trim(), password: form.password.value },
       });
-      state.authed = true;
-      renderAuthBtn();
-      toast('登录成功', 'ok');
-      route();
-    } catch (e) {
-      toast(e.message, 'error');
+      navigate('/admin', true);
+    } catch (ex) {
+      err.textContent = ex.message;
       btn.disabled = false;
       btn.textContent = '登录';
     }
-  };
-  $('#lg-btn').onclick = submit;
-  $('#lg-pass').onkeydown = (e) => {
-    if (e.key === 'Enter') submit();
-  };
-  $('#lg-user').onkeydown = (e) => {
-    if (e.key === 'Enter') $('#lg-pass').focus();
-  };
+  });
 }
 
-/* ---------------- 管理页 ---------------- */
+/* ============================================================
+   控制台
+   ============================================================ */
 
-function renderMonitorRow(m) {
-  const s = m.stats || {};
-  const last = m.last;
-  const stateBadge = !m.enabled
-    ? '<span class="badge off">暂停</span>'
-    : last
-      ? last.ok
-        ? '<span class="badge on">正常</span>'
-        : '<span class="badge warn">故障</span>'
-      : '<span class="badge off">待检查</span>';
-
-  return `
-  <tr data-id="${m.id}">
-    <td class="name">${esc(m.name)}${m.jobId ? '' : ' <span class="badge warn" title="未在 cron-job.org 创建任务">未调度</span>'}</td>
-    <td class="url hide-sm" title="${esc(m.url)}">${esc(m.url)}</td>
-    <td class="hide-sm"><code class="cron">${esc(m.cron)}</code>${
-      m.cronText && m.cronText !== m.cron ? `<span class="cron-desc">${esc(m.cronText)}</span>` : ''
-    }</td>
-    <td>${stateBadge}</td>
-    <td class="hide-sm">
-      <div style="font-size:12px">${fmtAgo(last?.ts)}</div>
-      <div style="font-size:11px;color:var(--text-faint)">${last ? (last.ok ? fmtMs(last.duration) : last.status ? 'HTTP ' + last.status : '无响应') : '—'}</div>
-    </td>
-    <td class="actions">
-      <button class="sm ghost" data-act="test">测试</button>
-      <button class="sm ghost" data-act="toggle">${m.enabled ? '暂停' : '启用'}</button>
-      <button class="sm ghost" data-act="edit">编辑</button>
-      <button class="sm danger" data-act="del">删除</button>
-    </td>
-  </tr>`;
-}
+let adminData = { monitors: [], settings: { showUrl: true } };
 
 async function renderAdmin() {
-  const view = $('#view');
-  if (!state.authed) return renderLogin();
-
-  view.innerHTML = '<div class="loading">加载中…</div>';
+  let session;
   try {
-    const [data, legacy] = await Promise.all([
-      api('/api/monitors'),
-      api('/api/migrate/legacy').catch(() => null),
-    ]);
-    state.monitors = data.monitors;
-    state.cronApi = data.cronApi;
-    state.origin = data.origin;
+    session = await api('/api/session');
+  } catch {
+    session = { authenticated: false };
+  }
+  if (!session.authenticated) return navigate('/login', true);
 
-    const legacyBar =
-      legacy && legacy.pending > 0
-        ? `<div class="panel" style="margin-top:0;border-color:#3d3418;background:#1d1a10">
-             <div class="panel-head" style="margin-bottom:0">
-               <span style="font-size:16px">🗂️</span>
-               <div>
-                 <h2 style="font-size:14px">检测到旧版数据</h2>
-                 <div class="hint">urls 表里有 ${legacy.total} 条记录，其中 ${legacy.pending} 条还没迁移${
-                   legacy.already ? `（${legacy.already} 条已存在，会跳过）` : ''
-                 }</div>
-               </div>
-               <div class="spacer"></div>
-               <button class="primary sm" id="migrateBtn">迁移 ${legacy.pending} 条</button>
-             </div>
-           </div>`
-        : '';
-
-    const rows = data.monitors.map(renderMonitorRow).join('');
-    view.innerHTML = `
-      ${legacyBar}
-      <div class="panel">
-        <div class="panel-head">
-          <h2>监控项</h2>
-          <span class="hint">${data.monitors.length} 个</span>
-          <div class="spacer"></div>
-          <button class="sm ghost" id="syncBtn" title="核对 cron-job.org 上的任务是否与本地一致（消耗 1 次 API 配额）">同步检查</button>
-          <button class="primary sm" id="addBtn">+ 新建监控</button>
+  app.innerHTML = `
+    ${topbar({ admin: true })}
+    <div class="wrap page">
+      <div class="admin-head">
+        <div>
+          <h1>控制台</h1>
+          <div class="sub" id="adminSub">加载中…</div>
         </div>
-        ${
-          !state.cronApi
-            ? `<div class="tip" style="margin-bottom:12px;color:var(--amber)">⚠️ 未配置 CRONJOB_API_KEY，新建的监控不会被自动调度。请在 Worker 里 <code class="cron">wrangler secret put CRONJOB_API_KEY</code></div>`
-            : ''
-        }
-        ${
-          data.monitors.length
-            ? `<table>
-                 <thead><tr>
-                   <th>名称</th><th class="hide-sm">地址</th><th class="hide-sm">计划</th>
-                   <th>状态</th><th class="hide-sm">最近</th><th style="text-align:right">操作</th>
-                 </tr></thead>
-                 <tbody>${rows}</tbody>
-               </table>`
-            : `<div class="empty-state"><div class="big">🛰️</div>还没有监控项，点右上角新建一个</div>`
-        }
-      </div>`;
-
-    $('#addBtn').onclick = () => openEditor(null);
-    $('#syncBtn').onclick = runSync;
-    const mb = $('#migrateBtn');
-    if (mb) mb.onclick = runMigrate;
-
-    $$('tbody tr').forEach((tr) => {
-      const id = Number(tr.dataset.id);
-      tr.addEventListener('click', (e) => {
-        const act = e.target?.dataset?.act;
-        if (!act) return;
-        const m = state.monitors.find((x) => x.id === id);
-        if (act === 'edit') openEditor(m);
-        else if (act === 'del') confirmDelete(m);
-        else if (act === 'toggle') toggleMonitor(m);
-        else if (act === 'test') testMonitor(m, e.target);
-      });
-    });
-  } catch (e) {
-    view.innerHTML = `<div class="empty-state">加载失败：${esc(e.message)}</div>`;
-  }
-}
-
-async function runMigrate() {
-  const btn = $('#migrateBtn');
-  btn.disabled = true;
-  btn.textContent = '迁移中…';
-  try {
-    const r = await api('/api/migrate/legacy', { method: 'POST' });
-    const parts = [`导入 ${r.imported} 条`, `跳过 ${r.skipped} 条`];
-    if (r.jobs) parts.push(`建任务 ${r.jobs} 个`);
-    if (r.jobErrors?.length) parts.push(`${r.jobErrors.length} 条没建上任务`);
-    toast(parts.join('，'), r.warning || r.jobErrors?.length ? 'error' : 'ok');
-    if (r.warning) console.warn(r.warning, r.jobErrors);
-    renderAdmin();
-  } catch (e) {
-    toast(e.message, 'error');
-    btn.disabled = false;
-    btn.textContent = '重试';
-  }
-}
-
-async function runSync() {
-  const btn = $('#syncBtn');
-  btn.disabled = true;
-  btn.textContent = '检查中…';
-  try {
-    const { report } = await api('/api/cron/sync', { method: 'POST' });
-    const lines = [];
-    if (report.ok) lines.push(`${report.ok} 个任务与远端一致`);
-    if (report.missing.length) lines.push(`${report.missing.length} 个远端任务丢失：${report.missing.map((x) => x.name).join('、')}`);
-    if (report.disabled.length) lines.push(`${report.disabled.length} 个状态不一致：${report.disabled.map((x) => x.name).join('、')}`);
-    if (report.orphan.length) lines.push(`远端多出 ${report.orphan.length} 个孤儿任务`);
-    toast(lines.join('；') || '一致', report.missing.length || report.disabled.length ? 'error' : 'ok');
-  } catch (e) {
-    toast(e.message, 'error');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = '同步检查';
-  }
-}
-
-async function toggleMonitor(m) {
-  try {
-    const r = await api(`/api/monitors/${m.id}/toggle`, { method: 'POST' });
-    if (r.warning) toast(r.warning, 'error');
-    else toast(r.enabled ? '已启用' : '已暂停', 'ok');
-    renderAdmin();
-  } catch (e) {
-    toast(e.message, 'error');
-  }
-}
-
-async function testMonitor(m, btn) {
-  btn.disabled = true;
-  btn.textContent = '测试中';
-  try {
-    const { result } = await api(`/api/monitors/${m.id}/test`, { method: 'POST' });
-    toast(
-      result.ok ? `正常 · HTTP ${result.status} · ${result.duration} ms` : `失败 · ${result.status ? 'HTTP ' + result.status : result.error} · ${result.duration} ms`,
-      result.ok ? 'ok' : 'error',
-    );
-    renderAdmin();
-  } catch (e) {
-    toast(e.message, 'error');
-    btn.disabled = false;
-    btn.textContent = '测试';
-  }
-}
-
-function confirmDelete(m) {
-  if (!confirm(`删除「${m.name}」？\n历史检查记录会一并删除，不可恢复。`)) return;
-  (async () => {
-    try {
-      const r = await api(`/api/monitors/${m.id}`, { method: 'DELETE' });
-      if (r.warning) toast(r.warning, 'error');
-      else toast('已删除', 'ok');
-      renderAdmin();
-    } catch (e) {
-      toast(e.message, 'error');
-    }
-  })();
-}
-
-/* ---------------- 编辑器 ---------------- */
-
-const PRESETS = [
-  ['每分钟', '* * * * *'],
-  ['每 5 分钟', '*/5 * * * *'],
-  ['每 10 分钟', '*/10 * * * *'],
-  ['每 30 分钟', '*/30 * * * *'],
-  ['每小时', '0 * * * *'],
-  ['每 6 小时', '0 */6 * * *'],
-  ['每天 0 点', '0 0 * * *'],
-];
-
-function openEditor(m) {
-  state.editing = m;
-  const isNew = !m;
-  const v = m || { name: '', url: '', cron: '*/5 * * * *', timezone: 'Asia/Shanghai', timeout: 15, expectStatus: '2xx', keyword: '', enabled: true, alert: true };
-
-  const overlay = document.createElement('div');
-  overlay.className = 'overlay';
-  overlay.innerHTML = `
-    <div class="modal">
-      <h3>${isNew ? '新建监控' : '编辑监控'}</h3>
-      <div class="field"><label>名称</label><input id="f-name" placeholder="我的博客" value="${esc(v.name)}" /></div>
-      <div class="field"><label>检查地址</label><input id="f-url" placeholder="https://example.com" value="${esc(v.url)}" /></div>
-      <div class="field">
-        <label>检查频率（cron 表达式，5 段）</label>
-        <input id="f-cron" placeholder="*/5 * * * *" value="${esc(v.cron)}" style="font-family:ui-monospace,monospace" />
-        <div class="presets">${PRESETS.map(([t, c]) => `<button type="button" data-cron="${esc(c)}">${esc(t)}</button>`).join('')}</div>
-        <div class="tip">格式：分 时 日 月 周，例 <code class="cron">*/5 * * * *</code> = 每 5 分钟。<a href="https://crontab.guru" target="_blank" rel="noopener">看不懂？</a></div>
-      </div>
-      <div class="row2">
-        <div class="field"><label>时区</label>
-          <select id="f-tz">
-            ${['Asia/Shanghai', 'Asia/Tokyo', 'Asia/Singapore', 'UTC', 'Europe/London', 'America/New_York', 'America/Los_Angeles']
-              .map((tz) => `<option value="${tz}" ${v.timezone === tz ? 'selected' : ''}>${tz}</option>`)
-              .join('')}
-          </select>
-        </div>
-        <div class="field"><label>超时（秒）</label><input id="f-timeout" type="number" min="5" max="60" value="${v.timeout}" /></div>
-      </div>
-      <div class="row2">
-        <div class="field"><label>期望状态码</label><input id="f-expect" placeholder="2xx 或 200,301" value="${esc(v.expectStatus || '2xx')}" /></div>
-        <div class="field"><label>内容关键字（可选）</label><input id="f-keyword" placeholder="页面须包含的文字" value="${esc(v.keyword || '')}" /></div>
-      </div>
-      <div class="row2">
-        <div class="field"><label>启用</label>
-          <select id="f-enabled"><option value="1" ${v.enabled ? 'selected' : ''}>是</option><option value="0" ${!v.enabled ? 'selected' : ''}>否（暂停）</option></select>
-        </div>
-        <div class="field"><label>故障时推送 Telegram</label>
-          <select id="f-alert"><option value="1" ${v.alert ? 'selected' : ''}>是</option><option value="0" ${!v.alert ? 'selected' : ''}>否</option></select>
+        <div class="toolbar">
+          <button class="btn primary" data-action="new">＋ 新增监控</button>
+          <button class="btn" data-action="sync">同步 cron-job.org</button>
+          <button class="btn ghost" data-action="settings">设置</button>
         </div>
       </div>
-      <div class="modal-foot">
-        <button id="f-cancel">取消</button>
-        <button class="primary" id="f-save">${isNew ? '创建' : '保存'}</button>
-      </div>
+      <div id="syncResult"></div>
+      <div class="card panel"><div class="rows" id="rows"><div class="loading"><span class="spinner"></span>加载中…</div></div></div>
     </div>`;
 
-  document.body.appendChild(overlay);
+  await loadAdmin();
+}
 
-  const close = () => overlay.remove();
-  overlay.addEventListener('click', (e) => {
-    if (e.target === overlay) close();
-  });
-  $('#f-cancel', overlay).onclick = close;
-  $$('.presets button', overlay).forEach((b) => {
-    b.onclick = () => ($('#f-cron', overlay).value = b.dataset.cron);
-  });
+async function loadAdmin() {
+  try {
+    const [data, settings] = await Promise.all([api('/api/monitors'), api('/api/settings')]);
+    adminData = { monitors: data.monitors || [], settings };
+  } catch (e) {
+    if (e.status === 401) return navigate('/login', true);
+    document.getElementById('rows').innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`;
+    return;
+  }
 
-  $('#f-save', overlay).onclick = async () => {
-    const btn = $('#f-save', overlay);
-    const payload = {
-      name: $('#f-name', overlay).value.trim(),
-      url: $('#f-url', overlay).value.trim(),
-      cron: $('#f-cron', overlay).value.trim(),
-      timezone: $('#f-tz', overlay).value,
-      timeout: Number($('#f-timeout', overlay).value) || 15,
-      expectStatus: $('#f-expect', overlay).value.trim(),
-      keyword: $('#f-keyword', overlay).value.trim(),
-      enabled: $('#f-enabled', overlay).value === '1',
-      alert: $('#f-alert', overlay).value === '1',
+  const list = adminData.monitors;
+  const sub = document.getElementById('adminSub');
+  if (sub) {
+    const cf = list.filter((m) => m.trigger === 'cf').length;
+    const cron = list.length - cf;
+    sub.textContent = `${list.length} 个监控 · CF 定时 ${cf} · cron-job.org ${cron}`;
+  }
+
+  const rows = document.getElementById('rows');
+  rows.innerHTML = list.length
+    ? list.map((m) => adminRow(m)).join('')
+    : `<div class="empty"><div class="big">${ICON.radar}</div>还没有监控项，点右上角「新增监控」开始</div>`;
+}
+
+function adminRow(m) {
+  const last = m.last;
+  const state = !m.enabled
+    ? ['muted', '已暂停']
+    : !last
+      ? ['muted', '待检查']
+      : last.ok
+        ? ['ok', '正常']
+        : ['bad', '异常'];
+
+  const badge =
+    m.trigger === 'cf'
+      ? '<span class="badge cf">' + ICON.bolt + ' CF 定时</span>'
+      : '<span class="badge cron">' + ICON.clock + ' cron-job.org</span>';
+  const missing = m.jobMissing && m.trigger !== 'cf' ? '<span class="badge warn">远端任务已消失</span>' : '';
+
+  return `<div class="row">
+    <div class="row-main">
+      <div class="row-title">${esc(m.name)} ${badge} ${missing}</div>
+      <div class="row-sub">${esc(m.url)}</div>
+      <div class="row-sub" style="font-family:var(--font)">${esc(m.cronText || cronText(m.cron))} · 超时 ${m.timeout}s · 期望 ${esc(m.expectStatus)}</div>
+    </div>
+    <div style="text-align:right;min-width:96px">
+      <span class="pill ${state[0]}"><i></i>${state[1]}</span>
+      <div style="color:var(--muted);font-size:11.5px;margin-top:5px">${last ? fmtAgo(last.ts) : '未检查'}</div>
+    </div>
+    <div class="row-actions">
+      ${missing ? `<button class="btn sm" data-action="rebuild" data-id="${m.id}">重建任务</button>` : ''}
+      <button class="btn sm" data-action="test" data-id="${m.id}">测试</button>
+      <button class="btn sm" data-action="edit" data-id="${m.id}">编辑</button>
+      <button class="btn sm" data-action="toggle" data-id="${m.id}">${m.enabled ? '暂停' : '启用'}</button>
+      <button class="btn sm danger" data-action="delete" data-id="${m.id}">删除</button>
+    </div>
+  </div>`;
+}
+
+/* ---------------- 弹窗基础设施 ---------------- */
+
+function openModal(inner, { wide = false } = {}) {
+  closeModal();
+  const ov = document.createElement('div');
+  ov.className = 'overlay';
+  ov.id = 'overlay';
+  ov.innerHTML = `<div class="modal" ${wide ? 'style="width:min(680px,100%)"' : ''}>${inner}</div>`;
+  ov.addEventListener('mousedown', (e) => {
+    if (e.target === ov) closeModal();
+  });
+  document.body.appendChild(ov);
+  document.body.style.overflow = 'hidden';
+  return ov;
+}
+
+function closeModal() {
+  const ov = document.getElementById('overlay');
+  if (ov) ov.remove();
+  document.body.style.overflow = '';
+}
+
+function confirmBox(title, text, okText = '确定', danger = true) {
+  return new Promise((resolve) => {
+    const ov = openModal(`
+      <div class="modal-head"><h3>${esc(title)}</h3></div>
+      <div class="modal-body"><p style="margin:0;color:var(--muted);font-size:13.5px;line-height:1.6">${esc(text)}</p></div>
+      <div class="modal-foot">
+        <button class="btn ghost" data-act="no">取消</button>
+        <button class="btn ${danger ? 'danger' : 'primary'}" data-act="yes">${esc(okText)}</button>
+      </div>`);
+    ov.addEventListener('click', (e) => {
+      const act = e.target.closest('[data-act]')?.dataset.act;
+      if (!act) return;
+      closeModal();
+      resolve(act === 'yes');
+    });
+  });
+}
+
+/* ---------------- 监控项表单 ---------------- */
+
+const CRON_PRESETS = [
+  ['* * * * *', '每分钟'],
+  ['*/5 * * * *', '5 分钟'],
+  ['*/10 * * * *', '10 分钟'],
+  ['*/30 * * * *', '30 分钟'],
+  ['0 * * * *', '每小时'],
+  ['0 0 * * *', '每天 0 点'],
+];
+
+const TIMEZONES = ['Asia/Shanghai', 'Asia/Tokyo', 'Asia/Singapore', 'UTC', 'Europe/London', 'America/New_York'];
+
+function monitorForm(m) {
+  const isEdit = Boolean(m);
+  const v = m || {
+    name: '',
+    url: '',
+    trigger: 'cronjob',
+    cron: '*/5 * * * *',
+    timezone: 'Asia/Shanghai',
+    timeout: 15,
+    expectStatus: '2xx',
+    keyword: '',
+    alert: true,
+    enabled: true,
+  };
+
+  const ov = openModal(`
+    <div class="modal-head"><h3>${isEdit ? '编辑监控' : '新增监控'}</h3></div>
+    <div class="modal-body">
+      <form id="monForm" class="form">
+        <div class="field">
+          <label>名称</label>
+          <input name="name" value="${esc(v.name)}" placeholder="例如：主站首页" required maxlength="100" />
+        </div>
+        <div class="field">
+          <label>目标地址</label>
+          <input name="url" value="${esc(v.url)}" placeholder="https://example.com" required />
+          <div class="hint">只支持 http / https</div>
+        </div>
+
+        <div class="field">
+          <label>触发方式</label>
+          <div class="seg">
+            <label>
+              <input type="radio" name="trigger" value="cronjob" ${v.trigger !== 'cf' ? 'checked' : ''} />
+              <span class="dotmark"></span>
+              <div><b>cron-job.org 定时</b><span>任意 cron 表达式，外部调度器每分钟检查</span></div>
+            </label>
+            <label>
+              <input type="radio" name="trigger" value="cf" ${v.trigger === 'cf' ? 'checked' : ''} />
+              <span class="dotmark"></span>
+              <div><b>Cloudflare 定时</b><span>Worker 内置 Cron，不依赖第三方，免费额度内</span></div>
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>执行频率</label>
+          <input name="cron" value="${esc(v.cron)}" placeholder="*/5 * * * *" required />
+          <div class="chips">
+            ${CRON_PRESETS.map(([c, t]) => `<button type="button" class="chip" data-cron="${c}">${t}</button>`).join('')}
+          </div>
+          <div class="hint" id="cronHint">${esc(cronText(v.cron))}</div>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label>时区</label>
+            <select name="timezone">
+              ${TIMEZONES.map((t) => `<option ${t === v.timezone ? 'selected' : ''}>${t}</option>`).join('')}
+            </select>
+          </div>
+          <div class="field">
+            <label>超时（秒）</label>
+            <input name="timeout" type="number" min="5" max="60" value="${v.timeout}" />
+          </div>
+        </div>
+
+        <div class="grid2">
+          <div class="field">
+            <label>期望状态码</label>
+            <input name="expectStatus" value="${esc(v.expectStatus)}" placeholder="2xx / 200 / 200-299" />
+          </div>
+          <div class="field">
+            <label>关键字（可选）</label>
+            <input name="keyword" value="${esc(v.keyword)}" placeholder="响应里必须包含的文字" />
+          </div>
+        </div>
+
+        <div class="switch">
+          <div class="txt"><b>异常时发送 Telegram 通知</b><span>失败按冷却时间推送，恢复时立刻推送</span></div>
+          <label class="toggle"><input type="checkbox" name="alert" ${v.alert ? 'checked' : ''} /><span class="track"></span></label>
+        </div>
+        <div class="switch">
+          <div class="txt"><b>启用</b><span>关闭后停止调度，但保留历史记录</span></div>
+          <label class="toggle"><input type="checkbox" name="enabled" ${v.enabled ? 'checked' : ''} /><span class="track"></span></label>
+        </div>
+      </form>
+    </div>
+    <div class="modal-foot">
+      <button class="btn ghost" data-act="cancel">取消</button>
+      <button class="btn primary" data-act="save">${isEdit ? '保存' : '创建'}</button>
+    </div>`);
+
+  const form = ov.querySelector('#monForm');
+  const cronInput = form.querySelector('[name=cron]');
+  const hint = ov.querySelector('#cronHint');
+
+  const syncHint = () => {
+    hint.textContent = cronText(cronInput.value);
+    const isCf = form.querySelector('[name=trigger]:checked').value === 'cf';
+    hint.textContent += isCf ? ' · 由 Cloudflare 每分钟 tick 派发' : '';
+  };
+  cronInput.addEventListener('input', syncHint);
+  form.querySelectorAll('[name=trigger]').forEach((r) => r.addEventListener('change', syncHint));
+
+  ov.querySelectorAll('[data-cron]').forEach((b) =>
+    b.addEventListener('click', () => {
+      cronInput.value = b.dataset.cron;
+      syncHint();
+    }),
+  );
+
+  ov.addEventListener('click', async (e) => {
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'cancel') closeModal();
+    if (act !== 'save') return;
+
+    const btn = e.target.closest('[data-act=save]');
+    const body = {
+      name: form.querySelector('[name=name]').value.trim(),
+      url: form.querySelector('[name=url]').value.trim(),
+      trigger: form.querySelector('[name=trigger]:checked').value,
+      cron: form.querySelector('[name=cron]').value.trim(),
+      timezone: form.querySelector('[name=timezone]').value,
+      timeout: Number(form.querySelector('[name=timeout]').value),
+      expectStatus: form.querySelector('[name=expectStatus]').value.trim(),
+      keyword: form.querySelector('[name=keyword]').value.trim(),
+      alert: form.querySelector('[name=alert]').checked,
+      enabled: form.querySelector('[name=enabled]').checked,
     };
-
     btn.disabled = true;
     btn.textContent = '保存中…';
     try {
-      const r = isNew
-        ? await api('/api/monitors', { method: 'POST', body: payload })
-        : await api(`/api/monitors/${m.id}`, { method: 'PUT', body: payload });
-      close();
-      if (r.warning) toast(r.warning, 'error');
-      else toast(isNew ? '已创建' : '已保存', 'ok');
-      renderAdmin();
-    } catch (e) {
-      toast(e.message, 'error');
+      const res = isEdit
+        ? await api(`/api/monitors/${m.id}`, { method: 'PUT', body })
+        : await api('/api/monitors', { method: 'POST', body });
+      closeModal();
+      toast(isEdit ? '已保存' : '已创建');
+      if (res?.warning) toast(res.warning, 'warn');
+      await loadAdmin();
+    } catch (ex) {
       btn.disabled = false;
-      btn.textContent = isNew ? '创建' : '保存';
+      btn.textContent = isEdit ? '保存' : '创建';
+      toast(ex.message, 'bad');
     }
-  };
-
-  setTimeout(() => $('#f-name', overlay)?.focus(), 50);
+  });
 }
 
-/* ---------------- 路由 ---------------- */
+/* ---------------- 设置 ---------------- */
 
-function route() {
-  const hash = location.hash || '#/status';
-  const tab = hash.startsWith('#/admin') ? 'admin' : 'status';
-  state.view = tab;
+async function openSettings() {
+  const s = await api('/api/settings').catch(() => ({ showUrl: true, cronApi: false }));
+  const ov = openModal(`
+    <div class="modal-head"><h3>设置</h3></div>
+    <div class="modal-body">
+      <div class="switch">
+        <div class="txt"><b>在状态页显示目标域名</b><span>关闭后公开页面只显示名称和状态，不暴露监控地址</span></div>
+        <label class="toggle"><input type="checkbox" id="showUrl" ${s.showUrl ? 'checked' : ''} /><span class="track"></span></label>
+      </div>
+      <div style="border-top:1px solid var(--border);margin:6px 0 12px"></div>
+      <div class="kv" style="display:grid;gap:8px">
+        <div>cron-job.org 接口：<b>${s.cronApi ? '已配置' : '未配置 API key'}</b></div>
+        <div>CF 定时：Worker 每分钟 tick，按各监控的 cron 命中执行</div>
+        <div>清理策略：每天 04:00 删除 90 天前的检查记录</div>
+        <div>自动同步：每天 03:00 核对 cron-job.org 上的任务是否还存在</div>
+      </div>
+    </div>
+    <div class="modal-foot"><button class="btn primary" data-act="ok">完成</button></div>`);
 
-  $$('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.tab === tab));
+  const box = ov.querySelector('#showUrl');
+  box.addEventListener('change', async () => {
+    try {
+      await api('/api/settings', { method: 'POST', body: { showUrl: box.checked } });
+      adminData.settings.showUrl = box.checked;
+      toast(box.checked ? '状态页将显示域名' : '状态页已隐藏域名');
+    } catch (e) {
+      box.checked = !box.checked;
+      toast(e.message, 'bad');
+    }
+  });
+  ov.addEventListener('click', (e) => {
+    if (e.target.closest('[data-act=ok]')) closeModal();
+  });
+}
 
-  clearInterval(state.timer);
-  if (tab === 'status') {
-    renderStatus();
-    state.timer = setInterval(() => {
-      if (document.visibilityState === 'visible') renderStatus();
-    }, 30000);
-  } else {
-    renderAdmin();
+/* ---------------- 同步面板 ---------------- */
+
+async function runSync() {
+  const btn = document.querySelector('[data-action=sync]');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '同步中…';
   }
-}
-
-window.addEventListener('hashchange', route);
-
-(async function init() {
   try {
-    const s = await api('/api/session');
-    state.authed = Boolean(s.authenticated);
-  } catch {
-    state.authed = false;
+    const { report } = await api('/api/cron/sync', { method: 'POST' });
+    renderSyncReport(report);
+    await loadAdmin();
+    toast(`同步完成：远端 ${report.remoteJobs} 个任务`);
+  } catch (e) {
+    toast(e.message, 'bad');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '同步 cron-job.org';
+    }
   }
-  renderAuthBtn();
-  route();
-})();
+}
+
+function renderSyncReport(r) {
+  const box = document.getElementById('syncResult');
+  if (!box) return;
+
+  const group = (label, items, render) =>
+    items.length
+      ? `<div class="sync-group"><div class="glabel">${label} · ${items.length}</div>${items.map(render).join('')}</div>`
+      : '';
+
+  const html = `
+    <div class="card sync-panel">
+      <h4>同步结果</h4>
+      <div class="kv">
+        <span>本地 <b>${r.total}</b></span>
+        <span>远端 <b>${r.remoteJobs}</b></span>
+        <span>一致 <b>${r.ok}</b></span>
+        <span>CF 定时 <b>${r.cf}</b></span>
+      </div>
+      ${group('远端已删除', r.missing, (x) => `<div class="sync-item"><span class="grow">${esc(x.name)} <code>#${x.jobId}</code></span><button class="btn sm" data-action="rebuild" data-id="${x.id}">重建任务</button></div>`)}
+      ${group('状态不一致', r.disabled, (x) => `<div class="sync-item"><span class="grow">${esc(x.name)}</span><code>${esc(x.reason)}</code></div>`)}
+      ${group('本站孤儿任务（可删除）', r.orphan, (x) => `<div class="sync-item"><span class="grow">${esc(x.title || x.url)} <code>#${x.jobId}</code></span><button class="btn sm danger" data-action="dropJob" data-job="${x.jobId}">删除远端</button></div>`)}
+      ${group('外部任务（可导入）', r.external, (x) => `<div class="sync-item"><span class="grow">${esc(x.title || x.url)} <code>${esc(x.cron)}</code></span><button class="btn sm" data-action="import" data-job="${x.jobId}">导入</button></div>`)}
+      ${!r.missing.length && !r.disabled.length && !r.orphan.length && !r.external.length ? '<div class="sync-group"><div class="sync-item">一切一致，没有需要处理的项目 ✅</div></div>' : ''}
+      <div class="hint" style="color:var(--muted);font-size:11.5px;margin-top:10px">导入外部任务会把它改为经本站 /api/hit 检查，这样才能记录统计。</div>
+    </div>`;
+  box.innerHTML = html;
+}
+
+/* ---------------- 动作分发 ---------------- */
+
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const action = el.dataset.action;
+  const id = Number(el.dataset.id);
+
+  if (action === 'theme') return toggleTheme();
+
+  if (action === 'logout') {
+    await api('/api/logout', { method: 'POST' }).catch(() => {});
+    return navigate('/');
+  }
+
+  if (action === 'new') return monitorForm(null);
+  if (action === 'settings') return openSettings();
+  if (action === 'sync') return runSync();
+
+  const m = adminData.monitors.find((x) => x.id === id);
+
+  if (action === 'edit' && m) return monitorForm(m);
+
+  if (action === 'test' && m) {
+    el.disabled = true;
+    el.textContent = '测试中…';
+    try {
+      const res = await api(`/api/monitors/${m.id}/test`, { method: 'POST' });
+      const r = res.result;
+      toast(r.ok ? `正常 · HTTP ${r.status} · ${r.duration}ms` : `异常 · ${r.error || `HTTP ${r.status}`}`, r.ok ? 'ok' : 'bad');
+      await loadAdmin();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+    } finally {
+      el.disabled = false;
+      el.textContent = '测试';
+    }
+    return;
+  }
+
+  if (action === 'toggle' && m) {
+    try {
+      const res = await api(`/api/monitors/${m.id}/toggle`, { method: 'POST' });
+      if (res.warning) toast(res.warning, 'warn');
+      await loadAdmin();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+    }
+    return;
+  }
+
+  if (action === 'delete' && m) {
+    const ok = await confirmBox('删除监控', `确定删除「${m.name}」？历史检查记录会一并清除，cron-job.org 上的任务也会删掉。`, '删除');
+    if (!ok) return;
+    try {
+      const res = await api(`/api/monitors/${m.id}`, { method: 'DELETE' });
+      if (res.warning) toast(res.warning, 'warn');
+      toast('已删除');
+      await loadAdmin();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+    }
+    return;
+  }
+
+  if (action === 'rebuild') {
+    el.disabled = true;
+    el.textContent = '重建中…';
+    try {
+      await api(`/api/monitors/${id}/rebuild`, { method: 'POST' });
+      toast('任务已重建');
+      await loadAdmin();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+    } finally {
+      el.disabled = false;
+      el.textContent = '重建任务';
+    }
+    return;
+  }
+
+  if (action === 'dropJob') {
+    const jobId = Number(el.dataset.job);
+    const ok = await confirmBox('删除远端任务', `确定从 cron-job.org 删除任务 #${jobId}？此操作不可撤销。`, '删除');
+    if (!ok) return;
+    try {
+      await api(`/api/cron/jobs/${jobId}`, { method: 'DELETE' });
+      toast('远端任务已删除');
+      await runSync();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+    }
+    return;
+  }
+
+  if (action === 'import') {
+    const jobId = Number(el.dataset.job);
+    el.disabled = true;
+    el.textContent = '导入中…';
+    try {
+      const res = await api('/api/cron/import', { method: 'POST', body: { jobId } });
+      toast('已导入');
+      if (res.warning) toast(res.warning, 'warn');
+      await runSync();
+    } catch (ex) {
+      toast(ex.message, 'bad');
+      el.disabled = false;
+      el.textContent = '导入';
+    }
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeModal();
+});
+
+/* ---------------- 启动 ---------------- */
+
+route();
