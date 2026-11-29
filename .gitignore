@@ -1,6 +1,12 @@
 .dev.vars
 .dev.vars.*
+!.dev.vars.example
 node_modules/
 .wrangler/
 dist/
 *.log
+
+# 想让 wrangler.toml 完全私有（推荐，以后连冲突都不会有）：
+# 1. 取消下面这行注释
+# 2. 执行 git rm --cached wrangler.toml && git commit -m "chore: wrangler.toml 转本地私有"
+# wrangler.toml

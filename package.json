@@ -10,7 +10,8 @@
     "db:init:local": "wrangler d1 execute auto-access --local --file=schema.sql",
     "test": "node test/unit.mjs",
     "smoke": "sh scripts/run-local.sh",
-    "smoke:cron": "sh scripts/smoke-cron.sh"
+    "smoke:cron": "sh scripts/smoke-cron.sh",
+    "preflight": "sh scripts/preflight.sh"
   },
   "dependencies": {
     "hono": "^4.6.14"

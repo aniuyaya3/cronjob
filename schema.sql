@@ -1,5 +1,6 @@
 -- Auto-access-system / Cloudflare Workers 版 D1 schema
--- 执行：npx wrangler d1 execute auto-access --remote --file=schema.sql
+-- 执行：npx wrangler d1 execute <你的库名> --remote --file=schema.sql
+-- 提示：新版本 Worker 首次请求会自动建表，这一步可以跳过
 
 CREATE TABLE IF NOT EXISTS urls (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
