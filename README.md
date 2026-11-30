@@ -107,7 +107,8 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 cron-job.org 只看到 `https://你的worker/api/hit?id=3&k=<签名>`，看不到被监控的站点。`k = HMAC(SESSION_SECRET, "hit.<id>")`，猜不出来；换掉 `SESSION_SECRET` 会让旧 `k` 失效，所以轮换要按下面的步骤走过渡。
 
-——-
+
+---
 
 ## 部署
 
