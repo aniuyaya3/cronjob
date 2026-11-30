@@ -116,7 +116,6 @@ cron-job.org 只看到 `https://你的worker/api/hit?id=3&k=<签名>`，看不�
 | Build command | `npm install` |
 | Deploy command | `npx wrangler deploy` |
 
-
 管理页点「同步 cron-job.org」可以核对本地与远端是否一致（消耗 1 次 API 配额），缺失的能一键重建，外部任务可以「仅纳管」或「接管并统计」。
 
 ### 密钥轮换
@@ -189,11 +188,18 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 | `TG_CHAT_ID` | 可选 | Telegram Chat ID（也可在设置页填，DB 优先） |
 | `CRON_API_BASE` | 可选 | 自建 / 代理 cron-job.org 时改 API 地址 |
 
-### 变量（`wrangler.toml` 的 `[vars]`）
+### 变量
+
+非敏感变量两种放法，二选一：
+
+- **控制台**：Settings → Variables and Secrets 里加，改完不用重新部署
+- **`wrangler.toml` 的 `[vars]`**：跟着代码走，适合需要 review 的配置
+
+`wrangler.toml` 顶部有 `keep_vars = true`，部署时保留控制台里手动加的变量。不加这行的话，`wrangler deploy` 会把 `[vars]` 当成**完整清单**：控制台加的明文变量会被删掉，`[vars]` 里写死的值会覆盖控制台（`ADMIN_USERNAME` 每次被写回 `admin` 就是这么来的）。secrets 不受影响，任何情况下都保留。
 
 | 名称 | 默认 | 说明 |
 | --- | --- | --- |
-| `ADMIN_USERNAME` | `admin` | 登录用户名，改完旧用户名立即失效 |
+| `ADMIN_USERNAME` | `admin` | 登录用户名，改完旧用户名立即失效；建议在控制台设置 |
 
 `wrangler.toml` 里的 `database_id` 是资源标识，不是密钥，可以公开；不想暴露就用 `wrangler.toml.example` + CI 注入。
 

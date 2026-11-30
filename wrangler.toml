@@ -3,6 +3,12 @@ main = "src/index.js"
 compatibility_date = "2025-08-01"
 workers_dev = true
 
+# 部署时保留控制台里手动加的变量（Settings → Variables and Secrets）。
+# 不写这行，wrangler deploy 会把下面的 [vars] 当成完整清单：
+# 控制台加的明文变量会被删掉，[vars] 里写死的值会覆盖控制台（ADMIN_USERNAME 被写回 admin 就是这么来的）。
+# secrets 不受影响，任何情况下都保留。
+keep_vars = true
+
 # 前端静态文件
 [assets]
 directory = "./public"
@@ -18,8 +24,9 @@ database_id = "f68f64f6-cbd5-415d-adae-e91fce86cbfe"
 [triggers]
 crons = ["* * * * *"]
 
+# 非敏感变量。留空 = 全部在控制台管理（配合上面的 keep_vars）。
+# 写在这里的值会在每次部署时覆盖控制台的值。
 [vars]
-ADMIN_USERNAME = "admin"
 
 # 以下敏感项用 npx wrangler secret put <NAME> 设置：
 #   ADMIN_PASSWORD     登录密码

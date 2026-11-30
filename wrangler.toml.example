@@ -13,6 +13,10 @@ main = "src/index.js"
 compatibility_date = "2025-08-01"
 workers_dev = true
 
+# 部署时保留控制台里手动加的变量。不写这行，deploy 会把 [vars] 当成完整清单，
+# 控制台加的明文变量会被删掉、[vars] 里写死的值会覆盖控制台。secrets 始终保留。
+keep_vars = true
+
 [assets]
 directory = "./public"
 binding = "ASSETS"
@@ -27,8 +31,10 @@ database_id = "REPLACE_ME_UUID"
 [triggers]
 crons = ["* * * * *"]
 
+# 非敏感变量。留空表示全部在控制台管理（配合上面的 keep_vars）；
+# 写在这里的值每次部署都会覆盖控制台。
 [vars]
-ADMIN_USERNAME = "admin"
+# ADMIN_USERNAME = "admin"
 
 # ------------------------------------------------------------
 # 敏感项用 npx wrangler secret put <NAME> 设置，不写进文件：
