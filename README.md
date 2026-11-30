@@ -262,15 +262,6 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 3. 设置页填入，点「发送测试消息」验证
 4. 可全局关闭推送；单个监控的 `alert` 关掉后，故障和恢复都不推
 
-### 数据保留
-
-`checks` 表每次检查一行，保留 90 天。每天 04:00（Asia/Shanghai）由 Cron Trigger 清理：
-
-```sql
-DELETE FROM checks WHERE ts < now - 90天
-```
-
----
 
 ## 配置
 
@@ -397,70 +388,9 @@ npm test          # 42 项：cron 解析/回写/描述、请求体、状态码�
 npm run test:e2e  # 81 项：真 workerd + 真 D1 + 假 cron-job.org / Telegram / Turnstile + 假靶站
 ```
 
-端到端测试会起假的 cron-job.org（记录收到的每个请求）、假 Telegram（记录每条消息）、假 Turnstile 和假靶站，验证：登录鉴权、建 job 的请求体、`/api/hit` 抓取与落库、在线率计算（含 2/3 = 66.67%）、关键字匹配、编辑/暂停/删除是否同步到远端。
-
-还会覆盖几条容易回归的边界：`tgPushEnabled=false` 时故障不推消息、`alert=false` 的监控故障和恢复都静默、25 个同 cron 的 CF 监控两轮 tick 内全部执行（超载顺延）、单 IP / 全局 / 并发三种登录失败计数、`SESSION_SECRET` 轮换期旧 `k` 仍可验签、「一键重建」把远端换到预置的新 key、切换主密钥后旧 key 立即作废、密钥缺失时接口直接 500。
 
 ---
 
-## FAQ
-
-**deploy 之后多出一个新 Worker？**
-`wrangler.toml` 的 `name` 必须和线上已有的名字一致，否则 deploy 会新建。
-
-**老库缺 `trigger_mode` 列？**
-不用管，Worker 启动时会用 `PRAGMA table_info` 检查并自动 `ALTER TABLE` 补上。
-
-**`no such table: monitors`？**
-旧版本部署过、表结构还是老的。跑一次 `npx wrangler d1 execute cron --remote --file=schema.sql`，或者随便访问一次首页让自动建表跑起来。
-
-**建了监控但一直「待检查」？**
-cron-job.org 还没到点，或者 `CRONJOB_API_KEY` 没设（新建时会提示「未调度」）。点「同步检查」看远端有没有这个 job。
-
-**重试会不会让 cron-job.org 判超时？**
-会多花时间，所以同步到 cron-job.org 的 `requestTimeout` 会自动按「最坏情况」放大（上限 60 秒）。重试次数和间隔别开太大，5 次 × 30 秒已经超过它的上限。
-
-**cron-job.org 上的任务被自动停用了？**
-它对连续失败的 job 会自动禁用。检查 Worker 是否可访问（`/api/health`），恢复后重新启用 job 即可。
-
-**免费额度够用吗？**
-10 个站 × 5 分钟一次约占 Workers 3%、D1 写入 6%。几十个站也在免费额度内；cron-job.org 的 API 配额只在你点按钮时消耗。
-
-<details>
-<summary><strong>从 1.x 升级</strong></summary>
-
-1.x 是「自动访问器」（`urls` / `logs` 两张表、CF Cron 每分钟 tick）。2.x 换成了监控语义，表结构全新：
-
-```bash
-npx wrangler d1 execute cron --remote --file=schema.sql   # 建新表
-npx wrangler deploy
-```
-
-部署完打开管理页，如果库里还有 `urls` 表，顶部会出现「检测到旧版数据」的横幅，点一下就把旧记录导入成监控项，间隔自动换算：
-
-| 旧 type | 新 cron |
-| --- | --- |
-| `24h_2m` / `24h` | `*/2 * * * *` |
-| `24h_5m` | `*/5 * * * *` |
-| `24h_10m` | `*/10 * * * *` |
-| `24h_30m` | `*/30 * * * *` |
-| `24h_1h` | `0 * * * *` |
-| `scheduled`（1:00-6:00 暂停） | `*/2 0,6-23 * * *` |
-
-导入时按 URL 去重，重复点不会产生重复记录；每条都会顺带在 cron-job.org 建好任务。旧 `logs` 表的历史不迁移（语义不同：那边记的是「访问成功」，这边记的是「检查结果」）。
-
-旧表不会被自动删除，也不再被读写。确认不需要旧数据后可以手动清掉：
-
-```sql
-DROP TABLE IF EXISTS urls;
-DROP TABLE IF EXISTS logs;
-```
-
-`TICK_TOKEN`、`MAX_VISITS_PER_TICK` 这些配置项已经废弃，可以删。
-
-</details>
-
----
 
 ## License
 
