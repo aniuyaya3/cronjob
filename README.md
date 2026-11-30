@@ -107,35 +107,6 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 cron-job.org 只看到 `https://你的worker/api/hit?id=3&k=<签名>`，看不到被监控的站点。`k = HMAC(SESSION_SECRET, "hit.<id>")`，猜不出来；换掉 `SESSION_SECRET` 会让旧 `k` 失效，所以轮换要按下面的步骤走过渡。
 
----
-
-## 快速开始
-
-```bash
-# 1. 克隆并安装
-git clone https://github.com/aniuyaya3/cronjob.git
-cd cronjob
-npm install
-
-# 2. 建 D1 库，把返回的 database_id 填进 wrangler.toml
-npx wrangler d1 create cron
-
-# 3. 配置（首次从模板复制）
-cp wrangler.toml.example wrangler.toml   # 改 name / database_name / database_id
-npx wrangler secret put ADMIN_PASSWORD   # 登录密码
-npx wrangler secret put SESSION_SECRET   # openssl rand -hex 32
-npx wrangler secret put CRONJOB_API_KEY  # cron-job.org → Settings → API key
-
-# 4. 部署
-npx wrangler deploy
-```
-
-打开 `https://<worker>.<你的子域>.workers.dev` 看状态页，进 `/login` 登录（用户名默认 `admin`），新建第一个监控。
-
-> 表不用手动建：Worker 第一次请求会自动建表。想手动执行也可以：`npm run db:init`。
-
----
-
 ## 部署
 
 ### 0. 准备
