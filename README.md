@@ -158,7 +158,7 @@ npx wrangler d1 create cron
 
 把返回的 `database_id` 填进 `wrangler.toml`（或 `cp wrangler.toml.example wrangler.toml` 后填三处 `REPLACE_ME`）。
 
-### 3. 设置 secrets
+### 3. 设置 secrets 选择密钥方式
 
 ```bash
 npx wrangler secret put ADMIN_PASSWORD      # 登录密码，自己定
@@ -232,9 +232,6 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 
 注意：重建走的是 cron-job.org 的 `PATCH /jobs/:id`，**每个 job 消耗 1 次 API 配额**（免费版 100 次/天），且一次请求内的子请求数有上限（免费版 50），job 特别多时按批点几次，或逐个「重建任务」。
 
----
-
-## 使用
 
 ### 添加第一个监控
 
