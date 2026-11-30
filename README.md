@@ -462,16 +462,6 @@ DROP TABLE IF EXISTS logs;
 
 ---
 
-## Contributing
-
-欢迎 issue 和 PR。提交前请先跑：
-
-```bash
-npm test && npm run test:e2e
-```
-
-改动涉及鉴权、`/api/hit`、密钥轮换时，请一并补回归测试。
-
 ## License
 
 [MIT](LICENSE) © 2026 aniuyaya3
