@@ -248,14 +248,6 @@ function beatBar(points) {
   return empties + filled;
 }
 
-function hostOf(url) {
-  try {
-    return new URL(url).host;
-  } catch {
-    return '';
-  }
-}
-
 function monitorCard(m) {
   const last = m.last;
   const state = !m.enabled
@@ -269,12 +261,11 @@ function monitorCard(m) {
   const beat = beatBar(m.heartbeat);
 
   const up = m.uptime || {};
-  const host = m.url ? hostOf(m.url) : '';
 
-  // 开启「显示目标域名」时，域名并进标题里（点线下划线区分），点标题直达目标站；
-  // 关闭时后端不返回 url，这里也不渲染任何地址，避免泄露。
-  const title = host
-    ? `<a class="mon-name mon-link" href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" title="打开 ${esc(m.url)}">${esc(m.name)}<span class="mon-host">${esc(host)}</span></a>`
+  // 开启「显示目标域名」时，标题本身就是指向目标站的链接（不额外显示域名文本）；
+  // 关闭时后端不返回 url，标题保持纯文本，避免泄露。
+  const title = m.url
+    ? `<a class="mon-name mon-link" href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" title="打开 ${esc(m.name)}">${esc(m.name)}</a>`
     : `<div class="mon-name">${esc(m.name)}</div>`;
 
   return `<article class="card mon">

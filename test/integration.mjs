@@ -875,12 +875,12 @@ async function main() {
     assert.ok(st.json.monitors.some((m) => m.url), '恢复后应返回 url');
   });
 
-  await t('主页卡片：状态在左、指标在右、域名并进标题（UI）', async () => {
+  await t('主页卡片：状态在左、指标在右、标题即链接（UI）', async () => {
     const r = await call('/app.js', { useCookie: false });
     assert.equal(r.status, 200);
     assert.ok(r.text.includes('mon-stats'), '成功率和响应时间应合并到卡片头部');
     assert.ok(r.text.includes('mon-link'), '标题应可点击跳转');
-    assert.ok(r.text.includes('mon-host'), '域名应并进标题而不是单独一行');
+    assert.ok(!r.text.includes('mon-host'), '不该把域名作为文本显示出来');
     assert.ok(!r.text.includes('class="mon-metrics"'), '不该再有 24h/7d/30d 三段指标');
     assert.ok(!r.text.includes('class="mon-url"'), '不该再有单独的域名行');
   });
