@@ -157,7 +157,7 @@ function toggleTheme() {
 
 function topbar({ admin = false } = {}) {
   return `<header class="topbar"><div class="topbar-inner">
-    <a class="brand" href="/" data-link><span class="logo">${ICON.logo}</span>站点监控 <small>uptime</small></a>
+    <a class="brand" href="/" data-link><span class="logo">${ICON.logo}</span>站点监控 <small>Cron-Job</small></a>
     <div class="spacer"></div>
     ${admin ? '<a class="btn ghost sm" href="/" data-link>状态页</a>' : ''}
     ${admin ? '<button class="btn ghost sm" data-action="logout">退出</button>' : ''}
