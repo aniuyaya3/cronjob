@@ -18,5 +18,23 @@
   },
   "devDependencies": {
     "wrangler": "^4.20.0"
-  }
+  },
+  "description": "轻量站点可用性监控，跑在 Cloudflare Workers + D1 上",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aniuyaya3/cronjob.git"
+  },
+  "homepage": "https://github.com/aniuyaya3/cronjob#readme",
+  "bugs": {
+    "url": "https://github.com/aniuyaya3/cronjob/issues"
+  },
+  "keywords": [
+    "uptime",
+    "monitor",
+    "cloudflare-workers",
+    "d1",
+    "status-page",
+    "telegram"
+  ]
 }
