@@ -125,7 +125,7 @@ const cronServer = http.createServer((req, res) => {
 
 /* ---------------- 假 Telegram ---------------- */
 
-const tgState = { messages: [] };
+const tgState = { messages: [], fail: 0 };
 
 const tgServer = http.createServer((req, res) => {
   let body = '';
@@ -136,11 +136,22 @@ const tgServer = http.createServer((req, res) => {
       res.end(JSON.stringify(obj));
     };
     if (req.url === '/__messages') return send(200, { messages: tgState.messages });
+    // 让接下来 n 次 sendMessage 返回 500，用来验证补发
+    if (req.url.startsWith('/__fail')) {
+      const n = Number(new URL(req.url, 'http://x').searchParams.get('n') || 1);
+      tgState.fail = Number.isFinite(n) ? n : 1;
+      return send(200, { ok: true, fail: tgState.fail });
+    }
     if (req.url === '/__reset') {
       tgState.messages = [];
+      tgState.fail = 0;
       return send(200, { ok: true });
     }
     if (req.method === 'POST' && /^\/bot[^/]+\/sendMessage$/.test(req.url)) {
+      if (tgState.fail > 0) {
+        tgState.fail -= 1;
+        return send(500, { ok: false, description: 'mock failure' });
+      }
       let j = {};
       try {
         j = JSON.parse(body || '{}');
@@ -1053,6 +1064,72 @@ async function main() {
     assert.ok(!msgs.some((m) => String(m.text).includes('B3-静默')), '关掉告警的监控不该出现在任何通知里');
 
     await call('/api/monitors/batch-delete', { method: 'POST', body: { ids: [off.json.id, on.json.id] } });
+  });
+
+  await t('同一轮故障只推一条，恢复推一条，再故障再推一条（B4）', async () => {
+    await fetch(`${TG_BASE}/__reset`);
+    await fetch(`http://127.0.0.1:${TARGET_PORT}/__mode?fail=1`);
+
+    const created = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'B4-去重', url: `http://127.0.0.1:${TARGET_PORT}/toggle`, cron: '* * * * *', trigger: 'cf' },
+    });
+    assert.equal(created.status, 200, created.text);
+    const id = created.json.id;
+
+    await scheduledTick();
+    await waitFor(async () => (await tgMessages()).length >= 1);
+
+    // 故障持续：再跑两轮，不该再发
+    await scheduledTick();
+    await scheduledTick();
+    await sleep(800);
+    assert.equal((await tgMessages()).length, 1, `同一轮故障重复推送了：${JSON.stringify(await tgMessages())}`);
+
+    // 恢复：一条
+    await fetch(`http://127.0.0.1:${TARGET_PORT}/__mode?fail=0`);
+    await scheduledTick();
+    await waitFor(async () => (await tgMessages()).length >= 2);
+    assert.ok(String((await tgMessages())[1].text).includes('已恢复'), '恢复通知内容不对');
+
+    // 再故障：又一条
+    await fetch(`http://127.0.0.1:${TARGET_PORT}/__mode?fail=1`);
+    await scheduledTick();
+    await waitFor(async () => (await tgMessages()).length >= 3);
+    await sleep(500);
+    assert.equal((await tgMessages()).length, 3, `新一轮故障推多了：${JSON.stringify(await tgMessages())}`);
+
+    await call('/api/monitors/batch-delete', { method: 'POST', body: { ids: [id] } });
+  });
+
+  await t('发送失败后由 cron tick 补发，不丢告警（B5）', async () => {
+    await fetch(`${TG_BASE}/__reset`);
+    await fetch(`http://127.0.0.1:${TARGET_PORT}/__mode?fail=1`);
+
+    const created = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'B5-补发', url: `http://127.0.0.1:${TARGET_PORT}/toggle`, cron: '* * * * *', trigger: 'cf' },
+    });
+    assert.equal(created.status, 200, created.text);
+    const id = created.json.id;
+
+    // 当次三次重试全部失败（0 / 1.5s / 4s 各一次）
+    await fetch(`${TG_BASE}/__fail?n=3`);
+    await scheduledTick();
+    await waitFor(async () => {
+      const list = (await call('/api/monitors')).json.monitors;
+      return list.find((m) => m.id === id)?.last;
+    });
+    await sleep(6000);
+    assert.equal((await tgMessages()).length, 0, '发送失败时不该被记成已发');
+
+    // 下一分钟 tick 补发
+    await scheduledTick();
+    await waitFor(async () => (await tgMessages()).length >= 1);
+    await sleep(500);
+    assert.equal((await tgMessages()).length, 1, `补发次数不对：${JSON.stringify(await tgMessages())}`);
+
+    await call('/api/monitors/batch-delete', { method: 'POST', body: { ids: [id] } });
   });
 
   console.log('\n双向同步');

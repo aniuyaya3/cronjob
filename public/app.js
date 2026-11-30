@@ -767,7 +767,7 @@ function monitorForm(m) {
         </div>
 
         <div class="switch">
-          <div class="txt"><b>异常时发送 Telegram 通知</b><span>失败按冷却时间推送，恢复时立刻推送</span></div>
+          <div class="txt"><b>异常时发送 Telegram 通知</b><span>正常转失败时推一条，恢复时再推一条，故障持续期间不重复</span></div>
           <label class="toggle"><input type="checkbox" name="alert" ${v.alert ? 'checked' : ''} /><span class="track"></span></label>
         </div>
         <div class="switch">

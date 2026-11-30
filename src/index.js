@@ -29,8 +29,10 @@ const IP_LOCK_MS = 5 * 60 * 1000;
 const GLOBAL_FAIL_SOFT_LIMIT = 10;
 const GLOBAL_WINDOW_MS = 10 * 60 * 1000;
 const GLOBAL_MAX_DELAY_MS = 5000;
-const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
+// 告警不再按固定冷却判重：只在状态跃迁时推送，发送失败由每分钟的 cron tick 补发
+const ALERT_RETRY_DELAYS_MS = [0, 1500, 4000];
 const DEFAULT_TZ = 'Asia/Shanghai';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 触发方式：cronjob = cron-job.org 外部调度；cf = Worker 内部 Cron Trigger
 const TRIGGER_CRONJOB = 'cronjob';
@@ -232,6 +234,8 @@ const SCHEMA = [
     last_duration INTEGER,
     last_error    TEXT,
     last_alert    INTEGER NOT NULL DEFAULT 0,
+    state         TEXT,
+    alert_pending TEXT,
     created_at    INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_monitors_enabled ON monitors(enabled)`,
@@ -279,6 +283,9 @@ async function ensureSchema(env) {
       await ensureColumn(env, 'monitors', 'retry_count', 'retry_count INTEGER NOT NULL DEFAULT 0');
       await ensureColumn(env, 'monitors', 'retry_interval', 'retry_interval INTEGER NOT NULL DEFAULT 3');
       await ensureColumn(env, 'monitors', 'sort_order', 'sort_order INTEGER NOT NULL DEFAULT 0');
+      // 告警状态机：state 记当前状态，alert_pending 记还没发出去的告警（fail / recover）
+      await ensureColumn(env, 'monitors', 'state', 'state TEXT');
+      await ensureColumn(env, 'monitors', 'alert_pending', 'alert_pending TEXT');
       // 老数据按 id 初始化顺序；新插入的用 MAX+1，不会撞上 0
       await env.DB.prepare('UPDATE monitors SET sort_order = id WHERE sort_order = 0').run();
       return true;
@@ -703,6 +710,11 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
       id,
     )
     .run();
+
+  // 关掉告警时把还没发出去的清掉，免得以后重新打开时冒出一条旧通知
+  if (!v.alert) {
+    await c.env.DB.prepare('UPDATE monitors SET alert_pending = NULL WHERE id = ?').bind(id).run();
+  }
 
   const origin = new URL(c.req.url).origin;
   const monitor = {
@@ -1316,30 +1328,96 @@ app.post('/api/settings/test-telegram', requireAuth, async (c) => {
   return c.json({ success: true });
 });
 
-/** 记录一次检查 + 状态变化告警（cron-job.org / CF / 手动 共用） */
+/** 当前状态：优先读 state 列，老数据（该列为 NULL）用 last_ok 兜底 */
+function stateOf(row) {
+  if (row.state === 'ok' || row.state === 'fail') return row.state;
+  if (row.last_ok === null || row.last_ok === undefined) return 'unknown';
+  return row.last_ok ? 'ok' : 'fail';
+}
+
+function alertText(m, kind) {
+  const status = m.last_status ? `HTTP ${m.last_status}` : '无响应';
+  const dur = m.last_duration === null || m.last_duration === undefined ? '—' : `${m.last_duration} ms`;
+  const when = hkString(m.last_ts);
+  if (kind === 'recover') {
+    return (
+      `🟢 <b>已恢复</b>\n\n📌 <b>${escapeHtml(m.name)}</b>\n🌐 ${escapeHtml(m.url)}\n` +
+      `✅ ${status} · ${dur}\n🕐 ${when}`
+    );
+  }
+  const err = m.last_error ? ` · ${escapeHtml(m.last_error)}` : '';
+  return (
+    `🔴 <b>监控异常</b>\n\n📌 <b>${escapeHtml(m.name)}</b>\n🌐 ${escapeHtml(m.url)}\n` +
+    `❌ ${status}${err}\n⏱ ${dur}\n🕐 ${when}`
+  );
+}
+
+/**
+ * 把一条待发告警真正发出去；成功才清 pending。
+ * 失败就留在库里，由下一分钟 cron tick 补发——补发延迟与这个监控自己的检查间隔无关，
+ * 1 分钟和 1 小时的任务都是最多等一分钟。
+ */
+async function flushAlert(env, m, attempts = 1) {
+  const kind = m.alert_pending === 'recover' ? 'recover' : 'fail';
+  for (let i = 0; i < attempts; i++) {
+    const wait = ALERT_RETRY_DELAYS_MS[i] ?? ALERT_RETRY_DELAYS_MS[ALERT_RETRY_DELAYS_MS.length - 1];
+    if (wait) await sleep(wait);
+    const r = await sendTelegram(env, alertText(m, kind));
+    if (r.sent) {
+      await env.DB.prepare('UPDATE monitors SET alert_pending = NULL, last_alert = ? WHERE id = ?')
+        .bind(Date.now(), m.id)
+        .run();
+      return true;
+    }
+    // 全局推送是关着的：这条直接作废，别在库里留成陈年旧账，等用户开了又冒出来
+    if (r.reason === 'disabled') {
+      await env.DB.prepare('UPDATE monitors SET alert_pending = NULL WHERE id = ?').bind(m.id).run();
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 清空队列：每分钟 scheduled 里跑，也由每次检查顺带触发 */
+async function drainAlerts(env) {
+  const { results } = await env.DB.prepare(
+    'SELECT * FROM monitors WHERE alert_pending IS NOT NULL AND alert = 1 ORDER BY last_ts LIMIT 5',
+  ).all();
+
+  let failed = 0;
+  for (const m of results || []) {
+    if (await flushAlert(env, m)) {
+      failed = 0;
+      continue;
+    }
+    // 连续几条都发不出去说明 Telegram 那边有问题，先停下，下一分钟再来
+    if (++failed >= 3) break;
+  }
+}
+
+/** 记录一次检查 + 状态跃迁告警（cron-job.org / CF / 手动 共用） */
 async function handleResult(env, row, result, source) {
   await recordCheck(env, row, result, source);
 
   try {
-    const wasOk = row.last_ok === null || row.last_ok === undefined ? null : Boolean(row.last_ok);
-    const now = Date.now();
-    if (!result.ok && row.alert) {
-      if (now - (row.last_alert || 0) >= ALERT_COOLDOWN_MS) {
-        await env.DB.prepare('UPDATE monitors SET last_alert = ? WHERE id = ?').bind(now, row.id).run();
-        await sendTelegram(
-          env,
-          `🔴 <b>监控异常</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
-            `❌ ${result.status ? `HTTP ${result.status}` : '无响应'}${result.error ? ` · ${escapeHtml(result.error)}` : ''}\n` +
-            `⏱ ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
-        );
-      }
-    } else if (result.ok && wasOk === false && row.alert) {
-      await sendTelegram(
-        env,
-        `🟢 <b>已恢复</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
-          `✅ HTTP ${result.status} · ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
-      );
+    const prev = stateOf(row);
+    const next = result.ok ? 'ok' : 'fail';
+
+    // 状态没变就什么都不发：同一轮故障只推一条，与检查间隔无关
+    if (next === prev) return;
+
+    if (!row.alert) {
+      await env.DB.prepare('UPDATE monitors SET state = ? WHERE id = ?').bind(next, row.id).run();
+      return;
     }
+
+    await env.DB.prepare('UPDATE monitors SET state = ?, alert_pending = ? WHERE id = ?')
+      .bind(next, next === 'fail' ? 'fail' : 'recover', row.id)
+      .run();
+
+    // 当次就发，别等下一分钟；三次都失败才留给 cron tick 兜底
+    const fresh = await env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(row.id).first();
+    if (fresh) await flushAlert(env, fresh, ALERT_RETRY_DELAYS_MS.length);
   } catch (e) {
     console.error('alert failed', e?.message);
   }
@@ -1585,6 +1663,9 @@ export default {
 
     // 每分钟：跑所有命中当前分钟的 CF 触发任务
     ctx.waitUntil(runCfChecks(env, at).catch((e) => console.error('cf checks failed', e?.message)));
+
+    // 每分钟：把没发出去的告警补发掉（与监控自己的检查周期无关）
+    ctx.waitUntil(drainAlerts(env).catch((e) => console.error('alert drain failed', e?.message)));
 
     // 每天 03:00：自动核对 cron-job.org 上的任务是否还在
     if (cronMatches(SYNC_CRON, at, DEFAULT_TZ)) {

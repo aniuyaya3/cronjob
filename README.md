@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![D1](https://img.shields.io/badge/D1-SQLite-003B57?logo=sqlite&logoColor=white)](https://developers.cloudflare.com/d1/)
-[![tests](https://img.shields.io/badge/tests-42%20unit%20%2B%2081%20e2e-brightgreen)](#测试)
+[![tests](https://img.shields.io/badge/tests-42%20unit%20%2B%2083%20e2e-brightgreen)](#测试)
 [![GitHub stars](https://img.shields.io/github/stars/aniuyaya3/cronjob?style=social)](https://github.com/aniuyaya3/cronjob/stargazers)
 
 [功能](#功能) · [快速开始](#快速开始) · [部署](#部署) · [配置](#配置) · [API](#api) · [安全](#安全) · [FAQ](#faq)
@@ -63,7 +63,8 @@
 
 ### 告警
 
-- Telegram 故障推送，10 分钟冷却；恢复时立刻再推一条
+- 只在状态跃迁时推送：正常 → 失败推一条，恢复再推一条，故障持续期间不重复（不按固定冷却，与检查间隔无关）
+- 发送失败不丢：留一条待发记录，由每分钟的 Cron Trigger 补发，1 小时周期的任务也是最多等一分钟
 - 设置页填 Bot Token + Chat ID，存 D1，接口只回掩码；带「发送测试消息」按钮
 - 可全局关闭推送；单个监控也能设 `alert=false`，故障和恢复都静默
 
@@ -353,7 +354,7 @@ curl 'http://127.0.0.1:8787/api/hit?id=1&k=<签名>'
 
 ```bash
 npm test          # 42 项：cron 解析/回写/描述、请求体、状态码匹配、重试与统计
-npm run test:e2e  # 81 项：真 workerd + 真 D1 + 假 cron-job.org / Telegram / Turnstile + 假靶站
+npm run test:e2e  # 83 项：真 workerd + 真 D1 + 假 cron-job.org / Telegram / Turnstile + 假靶站
 ```
 
 
