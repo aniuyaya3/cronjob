@@ -125,12 +125,9 @@ cron-job.org 只看到 `https://你的worker/api/hit?id=3&k=<签名>`，看不�
 > 这个 key 有全部 job 的读写权限，只存在 Worker 的 secret 里，不要提交到仓库。
 
 ### 2. 建 D1 库
-
-```bash
-npx wrangler d1 create cron
 ```
-
-把返回的 `database_id` 填进 `wrangler.toml`（或 `cp wrangler.toml.example wrangler.toml` 后填三处 `REPLACE_ME`）。
+ DB
+```
 
 ### 3. 设置 secrets 选择密钥方式
 
