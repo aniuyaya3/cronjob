@@ -17,7 +17,7 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 两种模式共用同一套抓取、统计、告警逻辑，区别只在于「谁按时叫醒 Worker」。默认用 cron-job.org；不想依赖第三方、或者任务很多时用 CF 定时（每分钟 1 次 tick，一天 1440 次请求，占免费额度 1.4%）。
 
-代价是 cron-job.org 会看到我们的回调地址 —— 但它**看不到被监控的站点**：它只请求 `https://你的worker/api/hit?id=3&k=<签名>`，真正的目标 URL 只存在 D1 里。`k` 是 `HMAC(SESSION_SECRET, "hit.<id>")`，猜不出来；换掉 `SESSION_SECRET` 全部失效。
+代价是 cron-job.org 会看到我们的回调地址 —— 但它**看不到被监控的站点**：它只请求 `https://你的worker/api/hit?id=3&k=<签名>`，真正的目标 URL 只存在 D1 里。`k` 是 `HMAC(SESSION_SECRET, "hit.<id>")`，猜不出来；换掉 `SESSION_SECRET` 会让旧 `k` 失效，所以轮换时要按下面的[密钥轮换](#密钥轮换)走一遍过渡。
 
 **cron-job.org 免费账号 API 配额约 100 次/天**，所以本项目的原则是：**只在用户点按钮时调 API，绝不定时轮询**。
 
@@ -29,7 +29,7 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 | 谁 | 频率 | 干什么 | 在哪看 |
 | --- | --- | --- | --- |
-| CF Cron Trigger | 每分钟 | ① 派发 `trigger=cf` 的监控（cron 命中当前分钟才抓）② 03:00 自动核对 cron-job.org ③ 04:00 清理 90 天前记录 | CF 控制台 → Workers → 你的 Worker → Settings → Cron Triggers |
+| CF Cron Trigger | 每分钟 | ① 派发 `trigger=cf` 的监控（cron 命中当前分钟才抓，**每次最多 20 个**，超出的进 `config.cf_pending` 队列顺延到下一次 tick）② 03:00 自动核对 cron-job.org ③ 04:00 清理 90 天前记录 | CF 控制台 → Workers → 你的 Worker → Settings → Cron Triggers |
 | cron-job.org | 各监控自己的 cron | 派发 `trigger=cronjob` 的监控，每个一项 job，标题 `[uptime] 名称`，URL 指向 `/api/hit` | cron-job.org 控制台 → Cronjobs |
 
 两条链路互不重叠：一个监控项只属于其中一种触发方式。切换触发方式时会自动清理另一种的残留（切到 CF 会删掉远端 job，切回 cron-job.org 会新建 job），不会出现同一个站被两边各跑一遍。
@@ -65,14 +65,14 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 ## 功能
 
-- 状态页（公开）：最近 40 次检查的心跳条（一次检查一个灯）、24h / 7d / 30d 在线率、平均响应时间、最近检查
+- 状态页（公开）：每张卡片一行头部 —— 状态标在左、标题居中、成功率和响应时间靠右；下面是最近 40 次检查的心跳条（一次检查一个灯）和最近检查时间
 - 管理页（登录后）：增删改监控项、暂停/启用、立即测试、cron 表达式预设
 - **两种触发方式**：Cloudflare 内置定时 / cron-job.org 外部调度，逐项可选，列表上有徽章区分
 - **双向同步**：页面上删 = 远端删；远端删了 = 同步时标记「远端任务已消失」，一键重建。每天 03:00 还会自动核对一次
 - **纳管 cron-job.org 上已有的任务**，两种方式：
   - **仅纳管**：只在本地登记，**远端任务一个字都不改**，cron-job.org 仍直接打目标站 —— 本站记录不到检查结果
   - **接管并统计**：把远端 URL 改成经本站 `/api/hit`，这样才能统计；原地址存在监控项里，随时可「改回直连」还原
-- **状态页可隐藏目标域名**：设置里关掉后，公开页面只显示名称和状态，不暴露监控地址
+- **状态页可隐藏目标域名**：开启时域名不是单独一行，而是**并进标题**（等宽字体 + 点线下划线，和标题名区分开），点标题直接在新标签打开目标站；关掉后公开页面只显示名称和状态，不暴露监控地址
 - 路径路由：`/` 状态页、`/login` 登录、`/admin` 控制台，状态页不再放登录按钮
 - 深色 / 浅色主题，跟随系统或手动切换（存 localStorage）
 - 期望状态码（`2xx` / `200` / `200-299` / `2xx,3xx`）、内容关键字校验、超时设置
@@ -128,6 +128,41 @@ npx wrangler secret put CRONJOB_API_KEY     # 第 1 步复制的 key
 ```
 
 Telegram 告警可以不设 secret —— 登录后在 **设置 → Telegram 通知** 里填 Bot Token 和 Chat ID 即可（存 D1 的 `config` 表）。想用环境变量也行：`TG_CHAT_ID`、`TG_BOT_TOKEN`，DB 里的值优先。
+
+登录人机验证（可选，防撞库）：在 Cloudflare Turnstile 建一个站点，然后
+
+```bash
+npx wrangler secret put TURNSTILE_SECRET     # Turnstile 的 secret key
+npx wrangler secret put TURNSTILE_SITE_KEY   # 站点 key，登录页用它渲染组件
+```
+
+两个都设了才会启用。不设也能跑，只是同一来源失败 5 次锁 5 分钟、全局失败累计到 10 次后只能等冷却。
+
+#### 密钥轮换
+
+`SESSION_SECRET` 同时用来签会话 cookie 和派生 `/api/hit` 的 `k`。直接换掉会让所有远端 job 的 `k` 失效，而 cron-job.org 对连续非 2xx 的 job 会自动停用。
+
+麻烦的是 **CF 的 secret 只写不可读** —— `wrangler secret list` 只给名字，线上那串旧值连你自己都看不到。所以过渡不能靠「把旧值留着」，而是**先把下一代密钥预置进来**，把远端任务换到新 key，最后才切主密钥：
+
+```bash
+openssl rand -hex 32                                  # 自己生成一个新值，记下来
+npx wrangler secret put SESSION_SECRET_NEXT           # ① 预置新密钥（旧 key 继续有效）
+# 设置页 → 运行信息 → 点「重建全部远端任务（换用新 key）」
+npx wrangler secret put SESSION_SECRET                # ② 把主密钥换成同一个新值
+npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常后删掉预置项
+```
+
+设了 `SESSION_SECRET_NEXT` 之后：
+
+- 新建 / 重建 / 编辑同步到 cron-job.org 的 job 一律用**新 key**（`hitKeyFor` 优先取 NEXT）
+- `/api/hit` 验签同时接受**旧 key 和新 key**，重建过程中两条路都通，不会出现空窗
+- 设置页「运行信息」显示**签名密钥：已预置新密钥（待切换）**，并给出「重建全部远端任务」按钮（对应 `POST /api/cron/rebuild-all`）
+
+第 ② 步之后会话 cookie 全部失效，需要重新登录一次（cookie 只用主密钥验签），这是预期行为。第 ③ 步之后旧 key 彻底作废。
+
+顺序别反：**先重建、再换 `SESSION_SECRET`**。反过来做，远端 job 会在「换了主密钥但还没重建」的窗口里全部 403。
+
+注意：重建走的是 cron-job.org 的 `PATCH /jobs/:id`，**每个 job 消耗 1 次 API 配额**（免费版 100 次/天），且一次请求内的子请求数有上限（免费版 50），job 特别多时按批点几次，或逐个「重建任务」。
 
 ### 5. 部署
 
@@ -186,9 +221,10 @@ npx wrangler tail                # 看实时日志
 | `POST` | `/api/monitors/:id/direct` | 把已接管的监控改回直连，远端 URL 还原成目标站 |
 | `DELETE` | `/api/cron/jobs/:jobId` | 删除远端孤儿任务 |
 | `POST` | `/api/monitors/:id/rebuild` | 远端 job 被删后重建（保留本地历史） |
+| `POST` | `/api/cron/rebuild-all` | 轮换 `SESSION_SECRET` 后，把所有 `/api/hit` 任务的 `k` 换成新密钥 |
 | `GET` | `/api/health` | 存活探针 |
 
-`/api/hit` 永远返回 200（抓取失败也返回 200，用 `ok:false` 表达）—— cron-job.org 连续失败会自动停用 job，告警交给本站更可控。
+`/api/hit` 永远返回 200 —— 抓取失败、id 不存在、`k` 验签不过都是 200 + `ok:false` + `error`，只在 Worker 日志里留 warn。cron-job.org 连续失败会自动停用 job，告警交给本站更可控。
 
 ---
 
@@ -205,10 +241,12 @@ npx wrangler dev
 
 ```bash
 npm test          # 42 项：cron 解析/回写/描述、请求体、状态码匹配、重试与统计
-npm run test:e2e  # 56 项：真 workerd + 真 D1 + 假 cron-job.org + 假靶站
+npm run test:e2e  # 80 项：真 workerd + 真 D1 + 假 cron-job.org / Telegram / Turnstile + 假靶站
 ```
 
-端到端测试会起一个假的 cron-job.org（记录收到的每个请求）和假靶站，验证：登录鉴权、建 job 的请求体、`/api/hit` 抓取与落库、在线率计算（含 2/3 = 66.67%）、关键字匹配、编辑/暂停/删除是否同步到远端。
+端到端测试会起假的 cron-job.org（记录收到的每个请求）、假 Telegram（记录每条消息）、假 Turnstile 和假靶站，验证：登录鉴权、建 job 的请求体、`/api/hit` 抓取与落库、在线率计算（含 2/3 = 66.67%）、关键字匹配、编辑/暂停/删除是否同步到远端。
+
+还会覆盖几条容易回归的边界：`tgPushEnabled=false` 时故障不推消息、`alert=false` 的监控故障和恢复都静默、25 个同 cron 的 CF 监控两轮 tick 内全部执行（超载顺延）、单 IP / 全局 / 并发三种登录失败计数、`SESSION_SECRET` 轮换期旧 `k` 仍可验签、「一键重建」把远端换到预置的新 key、切换主密钥后旧 key 立即作废、密钥缺失时接口直接 500。
 
 ---
 
@@ -275,9 +313,12 @@ cron-job.org 还没到点，或者 `CRONJOB_API_KEY` 没设（新建时会提示
 
 ## 安全
 
-- 密码用常数时间比较，连续 5 次失败锁 5 分钟
+- 密码用常数时间比较；登录失败按来源 IP 计数（5 次 / 5 分钟），并额外记一份全局计数（10 次触发人机验证）。计数在 D1 里原子累加，换 IP、并发撞库都不会把计数洗掉
 - 会话是 HMAC 签名的无状态 cookie（7 天），没有服务端 session 表
-- `/api/hit` 用 HMAC 派生的一次性 key，未签名请求一律 403
+- `SESSION_SECRET` 缺失或短于 16 位时，登录和所有需鉴权接口直接 500，不会退回默认串
+- `/api/hit` 用 HMAC 派生的 key 验签，过渡期内同时接受预置的 `SESSION_SECRET_NEXT`；验签失败返回 200 + `ok:false`（避免 cron-job.org 停用 job），只在日志里告警
+- 登录页不预填用户名，也不把 `ADMIN_USERNAME` 写死成 `admin`
+- 想再加一层兜底，可以在 CF 控制台给 `/api/login` 配一条 [Rate Limiting 规则](https://developers.cloudflare.com/waf/rate-limiting-rules/)（免费版可用，例如同一 IP 每分钟 20 次）；这一层在 Worker 之外，不消耗 D1 写入
 - 目标站 URL 不出现在 cron-job.org 的任务里
 - Telegram Bot Token 存在 D1 的 `config` 表，`GET /api/settings` 只返回 `1234…abcd` 这样的掩码，明文不出服务端
 - 建议部署后把 `wrangler.toml` 从 git 里移除（`git rm --cached wrangler.toml`），它含你的 `database_id`

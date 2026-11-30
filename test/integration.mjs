@@ -7,6 +7,7 @@
  *       D1 落库 → 状态页统计 → 编辑/暂停/删除同步到远端 → 同步检查
  */
 import http from 'node:http';
+import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { rmSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,11 +18,31 @@ const ROOT = path.resolve(import.meta.dirname, '..');
 const WORKER_PORT = 8791;
 const CRON_PORT = 8792;
 const TARGET_PORT = 8793;
+const TG_PORT = 8794;
+const TURNSTILE_PORT = 8795;
 const BASE = `http://127.0.0.1:${WORKER_PORT}`;
+const TG_BASE = `http://127.0.0.1:${TG_PORT}`;
 const STATE = mkdtempSync(path.join(tmpdir(), 'aas-state-'));
 
 let pass = 0;
 let failed = 0;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 和 worker 里 hitKeyFor 一致的派生方式，用来模拟「轮换前的旧 key」 */
+const b64url = (buf) =>
+  Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const hitKey = (secret, id) => b64url(crypto.createHmac('sha256', secret).update(`hit.${id}`).digest()).slice(0, 24);
+
+async function waitFor(fn, timeout = 25000, interval = 300) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() > deadline) throw new Error('等待超时');
+    await sleep(interval);
+  }
+}
 const t = async (name, fn) => {
   try {
     await fn();
@@ -102,11 +123,80 @@ const cronServer = http.createServer((req, res) => {
   });
 });
 
+/* ---------------- 假 Telegram ---------------- */
+
+const tgState = { messages: [] };
+
+const tgServer = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const send = (code, obj) => {
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.url === '/__messages') return send(200, { messages: tgState.messages });
+    if (req.url === '/__reset') {
+      tgState.messages = [];
+      return send(200, { ok: true });
+    }
+    if (req.method === 'POST' && /^\/bot[^/]+\/sendMessage$/.test(req.url)) {
+      let j = {};
+      try {
+        j = JSON.parse(body || '{}');
+      } catch {
+        /* ignore */
+      }
+      tgState.messages.push(j);
+      return send(200, { ok: true, result: { message_id: tgState.messages.length } });
+    }
+    send(404, { ok: false, description: 'no route' });
+  });
+});
+
+/* ---------------- 假 Turnstile ---------------- */
+
+const turnstileState = { calls: 0 };
+
+const turnstileServer = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    const send = (code, obj) => {
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.url === '/__reset') {
+      turnstileState.calls = 0;
+      return send(200, { ok: true });
+    }
+    let j = {};
+    try {
+      j = JSON.parse(body || '{}');
+    } catch {
+      /* ignore */
+    }
+    turnstileState.calls++;
+    send(200, { success: j.response === 'good-token' });
+  });
+});
+
 /* ---------------- 假靶站 ---------------- */
 
 let flakyCount = 0;
+const targetMode = { fail: false };
 const targetServer = http.createServer((req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${TARGET_PORT}`);
+  // 可切换状态的靶点：/__mode?fail=1 之后 /toggle 返回 500，用来测「故障→恢复」
+  if (url.pathname === '/__mode') {
+    targetMode.fail = url.searchParams.get('fail') === '1';
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end(targetMode.fail ? 'fail' : 'ok');
+  }
+  if (url.pathname === '/toggle') {
+    res.writeHead(targetMode.fail ? 500 : 200, { 'Content-Type': 'text/plain' });
+    return res.end(targetMode.fail ? 'down' : 'up');
+  }
   if (url.pathname === '/fail') {
     res.writeHead(500, { 'Content-Type': 'text/plain' });
     return res.end('boom');
@@ -175,47 +265,90 @@ const listen = (server, port) =>
 
 let wrangler = null;
 
-async function startWorker() {
-  const args = [
-    'dev',
-    '--port',
-    String(WORKER_PORT),
-    '--ip',
-    '127.0.0.1',
-    '--persist-to',
-    STATE,
-    '--var',
-    'ADMIN_USERNAME:admin',
-    '--var',
-    'ADMIN_PASSWORD:test-pass-123',
-    '--var',
-    `SESSION_SECRET:${'s'.repeat(48)}`,
-    '--var',
-    'CRONJOB_API_KEY:test-key',
-    '--var',
-    `CRON_API_BASE:http://127.0.0.1:${CRON_PORT}`,
-  ];
-  wrangler = spawn(path.join(ROOT, 'node_modules/.bin/wrangler'), args, {
-    cwd: ROOT,
-    env: { ...process.env, CI: 'true', NO_COLOR: '1' },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+async function startWorker(extraVars = {}, flags = []) {
+  const vars = {
+    ADMIN_USERNAME: 'admin',
+    ADMIN_PASSWORD: 'test-pass-123',
+    SESSION_SECRET: 's'.repeat(48),
+    CRONJOB_API_KEY: 'test-key',
+    CRON_API_BASE: `http://127.0.0.1:${CRON_PORT}`,
+    TG_API_BASE: TG_BASE,
+    ...extraVars,
+  };
+  const args = ['dev', '--port', String(WORKER_PORT), '--ip', '127.0.0.1', '--persist-to', STATE, ...flags];
+  for (const [k, v] of Object.entries(vars)) args.push('--var', `${k}:${v}`);
 
-  let log = '';
-  wrangler.stdout.on('data', (d) => (log += d));
-  wrangler.stderr.on('data', (d) => (log += d));
+  let lastLog = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    // detached：让 wrangler 和它拉起的 workerd 在同一个进程组里，收尾时能一起杀干净
+    const proc = spawn(path.join(ROOT, 'node_modules/.bin/wrangler'), args, {
+      cwd: ROOT,
+      env: { ...process.env, CI: 'true', NO_COLOR: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
+    });
+    wrangler = proc;
 
-  for (let i = 0; i < 120; i++) {
-    await new Promise((r) => setTimeout(r, 500));
-    try {
-      const res = await fetch(`${BASE}/api/health`);
-      if (res.ok) return;
-    } catch {
-      /* 还没起来 */
+    let log = '';
+    proc.stdout.on('data', (d) => (log += d));
+    proc.stderr.on('data', (d) => (log += d));
+
+    for (let i = 0; i < 120; i++) {
+      await sleep(500);
+      try {
+        const res = await fetch(`${BASE}/api/health`);
+        if (res.ok) return;
+      } catch {
+        /* 还没起来 */
+      }
+      if (proc.exitCode !== null) break;
     }
-    if (wrangler.exitCode !== null) break;
+
+    lastLog = log;
+    await stopWorker();
+    if (!/Address already in use|EADDRINUSE/.test(log) || attempt === 1) break;
+    await sleep(1500); // 端口还没释放，等一下再来一次
   }
-  throw new Error(`wrangler dev 启动失败：\n${log.slice(-3000)}`);
+  throw new Error(`wrangler dev 启动失败：\n${lastLog.slice(-3000)}`);
+}
+
+/** 停掉 worker（连它拉起的 workerd 一起）并等端口真正释放 */
+async function stopWorker() {
+  const proc = wrangler;
+  if (!proc) return;
+  wrangler = null;
+
+  const exited = new Promise((r) => proc.once('exit', r));
+  try {
+    process.kill(-proc.pid, 'SIGTERM');
+  } catch {
+    proc.kill('SIGTERM');
+  }
+  const hard = setTimeout(() => {
+    try {
+      process.kill(-proc.pid, 'SIGKILL');
+    } catch {
+      proc.kill('SIGKILL');
+    }
+  }, 6000);
+  await Promise.race([exited, sleep(9000)]);
+  clearTimeout(hard);
+
+  for (let i = 0; i < 40; i++) {
+    await sleep(250);
+    try {
+      await fetch(`${BASE}/api/health`, { signal: AbortSignal.timeout(300) });
+    } catch {
+      return;
+    }
+  }
+}
+
+/** 触发一次 Worker 的 scheduled（需要 --test-scheduled） */
+async function scheduledTick(cron = '* * * * *') {
+  const res = await fetch(`${BASE}/__scheduled?cron=${encodeURIComponent(cron)}`);
+  assert.equal(res.status, 200, 'scheduled 触发失败');
+  await sleep(400);
 }
 
 /* ---------------- HTTP 小工具 ---------------- */
@@ -250,9 +383,11 @@ const cronRequests = async () => (await fetch(`http://127.0.0.1:${CRON_PORT}/__r
 async function main() {
   await listen(cronServer, CRON_PORT);
   await listen(targetServer, TARGET_PORT);
+  await listen(tgServer, TG_PORT);
+  await listen(turnstileServer, TURNSTILE_PORT);
   await seedLegacyTables();
   console.log('wrangler dev 启动中…');
-  await startWorker();
+  await startWorker({}, ['--test-scheduled']);
   console.log(`wrangler dev 就绪 ${BASE}\n`);
 
   console.log('静态资源与鉴权');
@@ -361,14 +496,18 @@ async function main() {
 
   console.log('\n/api/hit 抓取与落库');
 
-  await t('错误 key 返回 403', async () => {
+  await t('错误 key 返回 200 + ok:false（不触发远端停用 job）', async () => {
     const r = await call(`/api/hit?id=${id1}&k=wrong-key-value`, { useCookie: false });
-    assert.equal(r.status, 403);
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, false);
+    assert.equal(r.json.error, 'forbidden');
   });
 
-  await t('不存在的 id 返回 403（先校验签名）', async () => {
+  await t('不存在的 id 也不会返回 4xx', async () => {
     const r = await call('/api/hit?id=9999&k=whatever', { useCookie: false });
-    assert.equal(r.status, 403);
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, false);
+    assert.equal(r.json.error, 'forbidden');
   });
 
   await t('正确 key → 抓到 200 并返回 ok', async () => {
@@ -691,6 +830,15 @@ async function main() {
     }
   });
 
+  await t('登录页用户名框不再预填 admin（B7）', async () => {
+    const r = await call('/app.js', { useCookie: false });
+    assert.equal(r.status, 200);
+    assert.ok(!/name="username"[^>]*value="admin"/.test(r.text), '用户名框不能预填 admin');
+    assert.ok(r.text.includes('placeholder="请输入用户名"'), '应保留占位提示');
+    assert.ok(r.text.includes('turnstile/v0/api.js'), '登录页要能按需加载 Turnstile');
+    assert.ok(r.text.includes('turnstileToken'), '登录请求要能带上验证 token');
+  });
+
   let cfId;
   await t('创建 CF 触发监控：不调用 cron-job.org', async () => {
     await fetch(`http://127.0.0.1:${CRON_PORT}/__reset`);
@@ -727,6 +875,54 @@ async function main() {
     assert.ok(st.json.monitors.some((m) => m.url), '恢复后应返回 url');
   });
 
+  await t('主页卡片：状态在左、指标在右、域名并进标题（UI）', async () => {
+    const r = await call('/app.js', { useCookie: false });
+    assert.equal(r.status, 200);
+    assert.ok(r.text.includes('mon-stats'), '成功率和响应时间应合并到卡片头部');
+    assert.ok(r.text.includes('mon-link'), '标题应可点击跳转');
+    assert.ok(r.text.includes('mon-host'), '域名应并进标题而不是单独一行');
+    assert.ok(!r.text.includes('class="mon-metrics"'), '不该再有 24h/7d/30d 三段指标');
+    assert.ok(!r.text.includes('class="mon-url"'), '不该再有单独的域名行');
+  });
+
+  console.log('\nCF tick 超载顺延（B2）');
+
+  const bulkIds = [];
+
+  await t('25 个同 cron 的 CF 监控：不会被静默丢弃，两轮 tick 内全部执行', async () => {
+    for (let i = 0; i < 25; i++) {
+      const r = await call('/api/monitors', {
+        method: 'POST',
+        body: {
+          name: `批量-${i + 1}`,
+          url: `http://127.0.0.1:${TARGET_PORT}/bulk`,
+          cron: '* * * * *',
+          trigger: 'cf',
+          alert: false,
+        },
+      });
+      assert.equal(r.status, 200, r.text);
+      bulkIds.push(r.json.id);
+    }
+
+    await scheduledTick();
+    await scheduledTick();
+
+    let done = 0;
+    await waitFor(async () => {
+      const list = (await call('/api/monitors')).json.monitors;
+      done = bulkIds.filter((id) => list.find((m) => m.id === id)?.last).length;
+      return done === bulkIds.length;
+    });
+    assert.equal(done, bulkIds.length, `只执行了 ${done}/25`);
+  });
+
+  await t('清理批量监控', async () => {
+    const r = await call('/api/monitors/batch-delete', { method: 'POST', body: { ids: bulkIds } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.deleted, 25);
+  });
+
   console.log('\nTelegram 设置');
 
   await t('未配置时测试接口返回 400', async () => {
@@ -755,6 +951,108 @@ async function main() {
 
     r = await call('/api/settings', { method: 'POST', body: { tgChatId: '' } });
     assert.equal(r.json.telegram.configured, false);
+  });
+
+  console.log('\n推送开关 / 告警抑制（B1 / B3）');
+
+  const tgMessages = async () => (await (await fetch(`${TG_BASE}/__messages`)).json()).messages;
+
+  let b1Id;
+  let b1Id2;
+
+  await t('保存 tgPushEnabled:false 后设置读回 false（B1）', async () => {
+    await fetch(`${TG_BASE}/__reset`);
+    const r = await call('/api/settings', {
+      method: 'POST',
+      body: { tgChatId: '123456789', tgBotToken: '111222:AAAbbbCCCdddEEE', tgPushEnabled: false },
+    });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.telegram.pushEnabled, false, '响应里就该是布尔 false');
+
+    const s = await call('/api/settings');
+    assert.equal(s.json.telegram.pushEnabled, false, '刷新后仍是 false');
+    assert.equal(s.json.telegram.configured, true);
+  });
+
+  await t('关闭推送后故障检查不调用 Telegram（B1）', async () => {
+    await fetch(`http://127.0.0.1:${TARGET_PORT}/__mode?fail=1`);
+    const r = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'B1-故障', url: `http://127.0.0.1:${TARGET_PORT}/toggle`, cron: '* * * * *', trigger: 'cf' },
+    });
+    assert.equal(r.status, 200, r.text);
+    b1Id = r.json.id;
+
+    await scheduledTick();
+    await waitFor(async () => {
+      const c = await call(`/api/monitors/${b1Id}/checks?limit=1`);
+      return c.json?.checks?.length > 0;
+    });
+
+    const msgs = await tgMessages();
+    assert.equal(msgs.length, 0, `关闭推送后不该发消息：${JSON.stringify(msgs)}`);
+    const c = await call(`/api/monitors/${b1Id}/checks?limit=1`);
+    assert.equal(c.json.checks[0].ok, false, '故障本身要照常记录');
+  });
+
+  await t('重新开启推送后故障恢复发送（B1）', async () => {
+    const r = await call('/api/settings', { method: 'POST', body: { tgPushEnabled: true } });
+    assert.equal(r.json.telegram.pushEnabled, true);
+
+    const created = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'B1-故障2', url: `http://127.0.0.1:${TARGET_PORT}/toggle`, cron: '* * * * *', trigger: 'cf' },
+    });
+    b1Id2 = created.json.id;
+
+    await scheduledTick();
+    await waitFor(async () => (await tgMessages()).length >= 1);
+    const msgs = await tgMessages();
+    assert.ok(msgs.some((m) => String(m.text || '').includes('监控异常')), JSON.stringify(msgs));
+  });
+
+  await t('删除 B1 用例监控', async () => {
+    const r = await call('/api/monitors/batch-delete', { method: 'POST', body: { ids: [b1Id, b1Id2] } });
+    assert.equal(r.status, 200, r.text);
+  });
+
+  await t('alert=false 的监控故障与恢复都不发消息（B3）', async () => {
+    await fetch(`${TG_BASE}/__reset`);
+    await fetch(`http://127.0.0.1:${TARGET_PORT}/__mode?fail=1`);
+
+    const off = await call('/api/monitors', {
+      method: 'POST',
+      body: {
+        name: 'B3-静默',
+        url: `http://127.0.0.1:${TARGET_PORT}/toggle`,
+        cron: '* * * * *',
+        trigger: 'cf',
+        alert: false,
+      },
+    });
+    const on = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'B3-告警', url: `http://127.0.0.1:${TARGET_PORT}/toggle`, cron: '* * * * *', trigger: 'cf' },
+    });
+    assert.equal(off.status, 200, off.text);
+    assert.equal(on.status, 200, on.text);
+
+    await scheduledTick();
+    await waitFor(async () => (await tgMessages()).length >= 1);
+    let msgs = await tgMessages();
+    assert.equal(msgs.length, 1, `只有开了告警的那条该发：${JSON.stringify(msgs)}`);
+    assert.ok(String(msgs[0].text).includes('B3-告警'), JSON.stringify(msgs[0]));
+
+    // 恢复：alert=false 的仍然一条都不发
+    await fetch(`http://127.0.0.1:${TARGET_PORT}/__mode?fail=0`);
+    await scheduledTick();
+    await waitFor(async () => (await tgMessages()).length >= 2);
+    msgs = await tgMessages();
+    assert.equal(msgs.length, 2, `恢复消息只该有一条：${JSON.stringify(msgs)}`);
+    assert.ok(String(msgs[1].text).includes('已恢复'), JSON.stringify(msgs[1]));
+    assert.ok(!msgs.some((m) => String(m.text).includes('B3-静默')), '关掉告警的监控不该出现在任何通知里');
+
+    await call('/api/monitors/batch-delete', { method: 'POST', body: { ids: [off.json.id, on.json.id] } });
   });
 
   console.log('\n双向同步');
@@ -918,6 +1216,250 @@ async function main() {
     assert.equal(r.status, 401);
   });
 
+  /* ================================================================== *
+   * 阶段二：换管理员用户名 + Turnstile + 密钥轮换
+   * ================================================================== */
+
+  console.log('\n阶段二：登录防护 / 密钥轮换（B5 / B6 / B7）');
+
+  await stopWorker();
+  await startWorker(
+    {
+      ADMIN_USERNAME: 'ops',
+      SESSION_SECRET: 's'.repeat(48),
+      SESSION_SECRET_NEXT: 'u'.repeat(48),
+      TURNSTILE_SECRET: 'turnstile-secret',
+      TURNSTILE_SITE_KEY: 'turnstile-site-key',
+      TURNSTILE_VERIFY_URL: `http://127.0.0.1:${TURNSTILE_PORT}/siteverify`,
+    },
+    ['--test-scheduled'],
+  );
+
+  const login = (body, ip) =>
+    call('/api/login', {
+      method: 'POST',
+      body,
+      useCookie: false,
+      headers: ip ? { 'cf-connecting-ip': ip } : {},
+    });
+
+  const keepCookie = (r) => {
+    cookie = (r.headers.get('set-cookie') || '').split(';')[0];
+  };
+
+  await t('改 ADMIN_USERNAME 后新用户名可登录，旧用户名失效（B7）', async () => {
+    const bad = await login({ username: 'admin', password: 'test-pass-123' }, '203.0.113.1');
+    assert.equal(bad.status, 401, '旧用户名应登录失败');
+    const ok = await login({ username: 'ops', password: 'test-pass-123' }, '203.0.113.1');
+    assert.equal(ok.status, 200, ok.text);
+    keepCookie(ok);
+    assert.equal((await call('/api/monitors')).status, 200);
+  });
+
+  await t('B5① 单 IP 连续失败被限，另一个来源不受牵连', async () => {
+    const ipA = '203.0.113.10';
+    for (let i = 0; i < 5; i++) {
+      const r = await login({ username: 'ops', password: 'wrong' }, ipA);
+      assert.equal(r.status, 401, `第 ${i + 1} 次应还是 401`);
+    }
+    const locked = await login({ username: 'ops', password: 'wrong' }, ipA);
+    assert.equal(locked.status, 429, '第 6 次应被这个 IP 限住');
+
+    const other = await login({ username: 'ops', password: 'test-pass-123' }, '203.0.113.11');
+    assert.equal(other.status, 200, '管理员从别的来源登录不能被锁死');
+    keepCookie(other);
+  });
+
+  await t('B5② 换 IP 不能重置全局挑战等级', async () => {
+    for (const ip of ['203.0.113.20', '203.0.113.21']) {
+      for (let i = 0; i < 5; i++) await login({ username: 'ops', password: 'wrong' }, ip);
+    }
+    const cfg = await call('/api/auth-config', { useCookie: false });
+    assert.equal(cfg.json.challengeRequired, true, '全局失败达阈值后应要求人机验证');
+
+    const fresh = await login({ username: 'ops', password: 'test-pass-123' }, '203.0.113.99');
+    assert.equal(fresh.status, 403, '换新 IP 也必须先过验证');
+    assert.equal(fresh.json.challenge, true);
+
+    const passed = await login(
+      { username: 'ops', password: 'test-pass-123', turnstileToken: 'good-token' },
+      '203.0.113.99',
+    );
+    assert.equal(passed.status, 200, passed.text);
+    keepCookie(passed);
+    assert.ok(turnstileState.calls >= 1, '应该真的去校验了 Turnstile');
+  });
+
+  await t('B5③ 同一来源并发失败不丢计数', async () => {
+    const ip = '198.51.100.200';
+    await Promise.all(
+      Array.from({ length: 6 }, () => login({ username: 'ops', password: 'wrong' }, ip)),
+    );
+    const r = await login({ username: 'ops', password: 'wrong' }, ip);
+    assert.equal(r.status, 429, `并发后应达到阈值被限，实际 ${r.status}`);
+
+    // 清掉全局计数，方便下一用例
+    const ok = await login({ username: 'ops', password: 'test-pass-123' }, '198.51.100.201');
+    assert.equal(ok.status, 200, '全局未达阈值时应能正常登录');
+    keepCookie(ok);
+  });
+
+  await t('B5③ 全局并发失败按原子累加，阈值不被稀释', async () => {
+    const ips = Array.from({ length: 12 }, (_, i) => `198.51.100.${10 + i}`);
+    const results = await Promise.all(ips.map((ip) => login({ username: 'ops', password: 'wrong' }, ip)));
+    assert.ok(
+      results.every((r) => r.status === 401 || r.status === 403),
+      `不该出现异常状态：${results.map((r) => r.status).join(',')}`,
+    );
+
+    const cfg = await call('/api/auth-config', { useCookie: false });
+    assert.equal(cfg.json.challengeRequired, true, '12 次并发失败后应达到挑战阈值');
+
+    const fresh = await login({ username: 'ops', password: 'test-pass-123' }, '198.51.100.99');
+    assert.equal(fresh.status, 403);
+    assert.equal(fresh.json.challenge, true);
+  });
+
+  let b6Id;
+  let b6JobId;
+
+  await t('B6 预置新密钥后旧 hit key 仍可用（重建过渡期）', async () => {
+    const s = await call('/api/settings');
+    assert.equal(s.json.secretNextSet, true, '设置里应显示已预置新密钥');
+
+    const okLogin = await login(
+      { username: 'ops', password: 'test-pass-123', turnstileToken: 'good-token' },
+      '198.51.100.98',
+    );
+    assert.equal(okLogin.status, 200, okLogin.text);
+    keepCookie(okLogin);
+
+    const created = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'B6-轮换', url: `http://127.0.0.1:${TARGET_PORT}/ok`, cron: '*/5 * * * *' },
+    });
+    assert.equal(created.status, 200, created.text);
+    b6Id = created.json.id;
+    b6JobId = created.json.jobId;
+    assert.ok(b6JobId);
+
+    // 新建的 job 应该已经用「预置的下一代」key
+    const nextKey = hitKey('u'.repeat(48), b6Id);
+    const job = cronState.jobs.get(b6JobId);
+    assert.ok(String(job.url).includes(`k=${nextKey}`), `新 job 应直接用新 key：${job.url}`);
+
+    // 模拟「轮换前建好的远端 job 里存的旧 k」
+    const oldKey = hitKey('s'.repeat(48), b6Id);
+    const r = await call(`/api/hit?id=${b6Id}&k=${oldKey}`, { useCookie: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true, `旧 key 应仍能验签：${r.text}`);
+
+    const r2 = await call(`/api/hit?id=${b6Id}&k=${nextKey}`, { useCookie: false });
+    assert.equal(r2.json.ok, true, '新 key 也要能用');
+  });
+
+  await t('B6 错误 key 也返回 200 + ok:false', async () => {
+    const r = await call(`/api/hit?id=${b6Id}&k=totally-wrong-key`, { useCookie: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, false);
+    assert.equal(r.json.error, 'forbidden');
+  });
+
+  await t('B6 一键重建把远端 job 换成新 key', async () => {
+    const rb = await call('/api/cron/rebuild-all', { method: 'POST' });
+    assert.equal(rb.status, 200, rb.text);
+    assert.ok(rb.json.rebuilt >= 1, JSON.stringify(rb.json));
+
+    assert.equal(rb.json.nextSecretInUse, true);
+
+    const job = cronState.jobs.get(b6JobId);
+    const newKey = hitKey('u'.repeat(48), b6Id);
+    assert.ok(String(job.url).includes(`k=${newKey}`), `远端应换新 key：${job.url}`);
+
+    const r = await call(`/api/hit?id=${b6Id}&k=${newKey}`, { useCookie: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true);
+  });
+
+  /* ================================================================== *
+   * 阶段三：切换主密钥（不需要知道旧值）
+   * ================================================================== */
+
+  console.log('\n阶段三：把 SESSION_SECRET 换成预置的新值（B6）');
+
+  await stopWorker();
+  await startWorker({ ADMIN_USERNAME: 'ops', SESSION_SECRET: 'u'.repeat(48) }, ['--test-scheduled']);
+
+  await t('切主密钥后远端 job 的 key 仍然有效（不用重建）', async () => {
+    const key = hitKey('u'.repeat(48), b6Id);
+    const r = await call(`/api/hit?id=${b6Id}&k=${key}`, { useCookie: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, true, `换完主密钥应该照常跑：${r.text}`);
+  });
+
+  await t('切换后旧 key 作废', async () => {
+    const r = await call(`/api/hit?id=${b6Id}&k=${hitKey('s'.repeat(48), b6Id)}`, { useCookie: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.json.ok, false, '旧 key 不该再被接受');
+    assert.equal(r.json.error, 'forbidden');
+  });
+
+  await t('设置页回到「正常」状态', async () => {
+    const login2 = await call('/api/login', {
+      method: 'POST',
+      body: { username: 'ops', password: 'test-pass-123' },
+      useCookie: false,
+    });
+    assert.equal(login2.status, 200, login2.text);
+    cookie = (login2.headers.get('set-cookie') || '').split(';')[0];
+    const st = await call('/api/settings');
+    assert.equal(st.json.secretNextSet, false);
+  });
+
+  /* ================================================================== *
+   * 阶段三：SESSION_SECRET 缺失
+   * ================================================================== */
+
+  console.log('\n阶段四：SESSION_SECRET 缺失（B4）');
+
+  await stopWorker();
+  await startWorker({ SESSION_SECRET: 'short' }, ['--test-scheduled']);
+
+  await t('没有有效 SESSION_SECRET 时登录返回 500（B4）', async () => {
+    const r = await login({ username: 'ops', password: 'test-pass-123' }, '203.0.113.50');
+    assert.equal(r.status, 500, r.text);
+    assert.match(r.json.error, /SESSION_SECRET/);
+  });
+
+  await t('需鉴权接口返回 500 而不是用默认串验签（B4）', async () => {
+    const r = await call('/api/monitors', { useCookie: false });
+    assert.equal(r.status, 500);
+    assert.match(r.json.error, /SESSION_SECRET/);
+  });
+
+  await t('用仓库旧默认串自签的 cookie 被拒（B4）', async () => {
+    const exp = Date.now() + 3600 * 1000;
+    const sig = b64url(crypto.createHmac('sha256', 'insecure-dev-secret-change-me').update(`session.${exp}`).digest());
+    const r = await call('/api/monitors', {
+      useCookie: false,
+      headers: { Cookie: `aas_session=${exp}.${sig}` },
+    });
+    assert.equal(r.status, 500, '没配密钥就该整体拒绝');
+  });
+
+  await t('/api/session 返回 500（B4）', async () => {
+    const r = await call('/api/session', { useCookie: false });
+    assert.equal(r.status, 500);
+  });
+
+  await t('公开状态页仍可用，/api/hit 仍是 200（B4）', async () => {
+    const st = await call('/api/status', { useCookie: false });
+    assert.equal(st.status, 200);
+    const hit = await call(`/api/hit?id=${b6Id}&k=whatever`, { useCookie: false });
+    assert.equal(hit.status, 200);
+    assert.equal(hit.json.ok, false);
+  });
+
   console.log(`\n结果: 通过 ${pass}, 失败 ${failed}`);
 }
 
@@ -932,6 +1474,8 @@ main()
     } catch {}
     cronServer.close();
     targetServer.close();
+    tgServer.close();
+    turnstileServer.close();
     try {
       rmSync(STATE, { recursive: true, force: true });
     } catch {}

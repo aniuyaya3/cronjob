@@ -248,6 +248,14 @@ function beatBar(points) {
   return empties + filled;
 }
 
+function hostOf(url) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+}
+
 function monitorCard(m) {
   const last = m.last;
   const state = !m.enabled
@@ -261,22 +269,23 @@ function monitorCard(m) {
   const beat = beatBar(m.heartbeat);
 
   const up = m.uptime || {};
+  const host = m.url ? hostOf(m.url) : '';
+
+  // 开启「显示目标域名」时，域名并进标题里（点线下划线区分），点标题直达目标站；
+  // 关闭时后端不返回 url，这里也不渲染任何地址，避免泄露。
+  const title = host
+    ? `<a class="mon-name mon-link" href="${esc(m.url)}" target="_blank" rel="noopener noreferrer" title="打开 ${esc(m.url)}">${esc(m.name)}<span class="mon-host">${esc(host)}</span></a>`
+    : `<div class="mon-name">${esc(m.name)}</div>`;
 
   return `<article class="card mon">
     <div class="mon-head">
-      <div>
-        <div class="mon-name">${esc(m.name)}</div>
-        ${m.url ? `<div class="mon-url">${esc(m.url)}</div>` : ''}
+      <span class="pill ${state[0]}"><i></i>${state[1]}</span>
+      ${title}
+      <div class="mon-stats" title="成功率按最近 24 小时统计">
+        <span class="k">成功率</span><b>${fmtPct(up.h24)}</b>
+        <span class="dot">·</span>
+        <span class="k">响应</span><b>${fmtMs(m.avgMs?.h24 ?? last?.duration)}</b>
       </div>
-      <div class="right">
-        <span class="pill ${state[0]}"><i></i>${state[1]}</span>
-      </div>
-    </div>
-    <div class="mon-metrics">
-      <div class="metric"><div class="k">24 小时</div><div class="v">${fmtPct(up.h24)}</div></div>
-      <div class="metric"><div class="k">7 天</div><div class="v">${fmtPct(up.d7)}</div></div>
-      <div class="metric"><div class="k">30 天</div><div class="v">${fmtPct(up.d30)}</div></div>
-      <div class="metric"><div class="k">响应</div><div class="v">${fmtMs(m.avgMs?.h24 ?? last?.duration)}</div></div>
     </div>
     <div class="beat">${beat}</div>
     <div class="mon-foot">
@@ -310,12 +319,13 @@ async function renderLogin() {
         <form id="loginForm" class="form" autocomplete="on">
           <div class="field">
             <label for="u">用户名</label>
-            <input id="u" name="username" autocomplete="username" value="admin" required />
+            <input id="u" name="username" autocomplete="username" placeholder="请输入用户名" required />
           </div>
           <div class="field">
             <label for="p">密码</label>
             <input id="p" name="password" type="password" autocomplete="current-password" required />
           </div>
+          <div id="tsBox" style="display:none;margin:2px 0 4px"></div>
           <div id="loginErr" style="color:var(--bad);font-size:12.5px;min-height:16px"></div>
           <button class="btn primary" type="submit">登录</button>
         </form>
@@ -326,6 +336,45 @@ async function renderLogin() {
     </div>`;
 
   const form = document.getElementById('loginForm');
+  let tsToken = '';
+  let tsWidget = null;
+
+  // 全局失败累计到阈值后，后端会要求人机验证；这里按需加载 Turnstile
+  (async () => {
+    let cfg = { turnstileSiteKey: null };
+    try {
+      cfg = await api('/api/auth-config');
+    } catch {
+      return;
+    }
+    if (!cfg?.turnstileSiteKey) return;
+
+    const box = document.getElementById('tsBox');
+    box.style.display = 'block';
+    const mount = () => {
+      if (!window.turnstile) return;
+      tsWidget = window.turnstile.render(box, {
+        sitekey: cfg.turnstileSiteKey,
+        theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light',
+        callback: (t) => {
+          tsToken = t;
+        },
+        'expired-callback': () => {
+          tsToken = '';
+        },
+        'error-callback': () => {
+          tsToken = '';
+        },
+      });
+    };
+    if (window.turnstile) return mount();
+    const script = document.createElement('script');
+    script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+    script.async = true;
+    script.onload = mount;
+    document.head.appendChild(script);
+  })();
+
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const btn = form.querySelector('button');
@@ -336,11 +385,19 @@ async function renderLogin() {
     try {
       await api('/api/login', {
         method: 'POST',
-        body: { username: form.username.value.trim(), password: form.password.value },
+        body: {
+          username: form.username.value.trim(),
+          password: form.password.value,
+          ...(tsToken ? { turnstileToken: tsToken } : {}),
+        },
       });
       navigate('/admin', true);
     } catch (ex) {
       err.textContent = ex.message;
+      if (ex.status === 403 && tsWidget !== null && window.turnstile) {
+        tsToken = '';
+        window.turnstile.reset(tsWidget);
+      }
       btn.disabled = false;
       btn.textContent = '登录';
     }
@@ -837,6 +894,12 @@ async function openSettings() {
       <div class="section-title">运行信息</div>
       <div class="kv" style="display:grid;gap:8px">
         <div>cron-job.org 接口：<b>${s.cronApi ? '已配置' : '未配置 API key'}</b></div>
+        <div>签名密钥：<b>${s.secretNextSet ? '已预置新密钥（待切换）' : '正常'}</b></div>
+        ${
+          s.secretNextSet
+            ? '<div><button class="btn sm" data-act="rebuildAll">重建全部远端任务（换用新 key）</button><div class="hint" style="margin-top:6px">换完后把 SESSION_SECRET 改成同一个新值，确认登录正常，再删掉 SESSION_SECRET_NEXT</div></div>'
+            : ''
+        }
         <div>CF 定时：Worker 每分钟 tick，按各监控的 cron 命中执行</div>
         <div>清理策略：每天 04:00 删除 90 天前的检查记录</div>
         <div>自动同步：每天 03:00 核对 cron-job.org 上的任务是否还存在</div>
@@ -905,6 +968,23 @@ async function openSettings() {
       } finally {
         btn.disabled = false;
         btn.textContent = '发送测试消息';
+      }
+      return;
+    }
+
+    if (act === 'rebuildAll') {
+      const btn = e.target.closest('[data-act=rebuildAll]');
+      btn.disabled = true;
+      btn.textContent = '重建中…';
+      try {
+        const r = await api('/api/cron/rebuild-all', { method: 'POST' });
+        if (r.failed?.length) toast(`${r.rebuilt} 个已换新 key，${r.failed.length} 个失败`, 'bad');
+        else toast(`${r.rebuilt} 个远端任务已换用新 key`);
+      } catch (err) {
+        toast(err.message, 'bad');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '重建全部远端任务（换用新 key）';
       }
       return;
     }

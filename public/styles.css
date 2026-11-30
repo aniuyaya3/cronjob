@@ -185,9 +185,22 @@ button { font-family: inherit; }
 .mon:hover { border-color: var(--border-strong); transform: translateY(-1px); box-shadow: var(--shadow); }
 
 .mon-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.mon-name { font-weight: 650; font-size: 15px; }
-.mon-url { color: var(--muted); font-size: 12px; font-family: var(--mono); word-break: break-all; }
+.mon-name { font-weight: 650; font-size: 15px; min-width: 0; }
+/* 显示域名时域名并进标题，用点线下划线 + 等宽字体和标题本身区分开 */
+.mon-link { display: inline-flex; align-items: baseline; gap: 8px; color: inherit; text-decoration: none; min-width: 0; }
+.mon-host {
+  font-family: var(--mono); font-size: 12px; font-weight: 450; color: var(--muted);
+  text-decoration: underline; text-decoration-style: dotted; text-decoration-thickness: 1px;
+  text-underline-offset: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  max-width: 44vw;
+}
+.mon-link:hover .mon-host { color: var(--accent); text-decoration-style: solid; }
 .mon-head .right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.mon-stats { margin-left: auto; display: flex; align-items: baseline; gap: 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.mon-stats .k { font-size: 11.5px; letter-spacing: 0.02em; }
+.mon-stats b { font-size: 13px; font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; }
+.mon-stats .dot { opacity: 0.4; }
+@media (max-width: 520px) { .mon-stats { width: 100%; margin-left: 0; } }
 
 .pill {
   display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px;
@@ -199,12 +212,7 @@ button { font-family: inherit; }
 .pill.warn { color: var(--warn); background: var(--warn-bg); }
 .pill.muted { color: var(--muted); background: var(--panel-2); }
 
-.mon-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 13px 0 12px; }
-@media (max-width: 560px) { .mon-metrics { grid-template-columns: repeat(2, 1fr); } }
-.metric .k { color: var(--muted); font-size: 11px; letter-spacing: 0.04em; text-transform: uppercase; }
-.metric .v { font-size: 15px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
-
-.beat { display: flex; gap: 2px; height: 30px; align-items: stretch; }
+.beat { display: flex; gap: 2px; height: 30px; align-items: stretch; margin-top: 12px; }
 .beat span {
   flex: 1; border-radius: 2.5px; background: var(--panel-2); min-width: 2px;
   transition: transform var(--t), filter var(--t);

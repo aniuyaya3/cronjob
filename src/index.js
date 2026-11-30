@@ -22,8 +22,13 @@ const app = new Hono();
  * ------------------------------------------------------------------ */
 
 const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
-const MAX_LOGIN_FAILS = 5;
-const LOGIN_LOCK_MS = 5 * 60 * 1000;
+// 登录防护：单 IP 硬限（只锁这个 IP，锁不住管理员）
+const IP_FAIL_LIMIT = 5;
+const IP_LOCK_MS = 5 * 60 * 1000;
+// 登录防护：全局层只做递增延迟，不做硬锁，避免任何人输错几次就把管理员挡在门外
+const GLOBAL_FAIL_SOFT_LIMIT = 10;
+const GLOBAL_WINDOW_MS = 10 * 60 * 1000;
+const GLOBAL_MAX_DELAY_MS = 5000;
 const ALERT_COOLDOWN_MS = 10 * 60 * 1000;
 const DEFAULT_TZ = 'Asia/Shanghai';
 
@@ -34,6 +39,10 @@ const TRIGGER_CF = 'cf';
 const TRIGGER_EXTERNAL = 'external';
 // 单次 tick 最多并发检查多少个 CF 任务，避免撑爆一次 scheduled 调用
 const CF_MAX_PER_TICK = 20;
+// 顺延队列上限：持续超载时宁可报错也不要无限堆积
+const CF_PENDING_MAX = 200;
+// 顺延超过这个时间的任务直接丢弃（Worker 停摆很久后没必要再补跑陈旧检查）
+const CF_PENDING_TTL_MS = 60 * 60 * 1000;
 // 清理 + 自动同步（每天各一次，走同一条每分钟的 tick）
 const CLEANUP_CRON = '0 4 * * *';
 const SYNC_CRON = '0 3 * * *';
@@ -43,6 +52,32 @@ const encoder = new TextEncoder();
 /* ------------------------------------------------------------------ *
  * 基础工具
  * ------------------------------------------------------------------ */
+
+/** 宽容解析布尔：兼容早期写进 config 的字符串 'true'/'false' */
+function asBool(v, def = false) {
+  if (v === true || v === 1) return true;
+  if (v === false || v === 0) return false;
+  if (typeof v === 'string') {
+    const t = v.trim().toLowerCase();
+    if (t === 'true' || t === '1') return true;
+    if (t === 'false' || t === '0' || t === '') return false;
+  }
+  return def;
+}
+
+async function sha256Hex(input) {
+  const buf = await crypto.subtle.digest('SHA-256', encoder.encode(String(input)));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** 取真实来源 IP（CF 会带 cf-connecting-ip；本地 dev 退回 x-forwarded-for） */
+function clientIp(c) {
+  return (
+    c.req.header('cf-connecting-ip') ||
+    (c.req.header('x-forwarded-for') || '').split(',')[0].trim() ||
+    'unknown'
+  );
+}
 
 function hkString(ts = Date.now()) {
   return new Date(ts + 8 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
@@ -74,29 +109,71 @@ async function hmacSign(secret, message) {
   return b64urlEncode(new Uint8Array(sig));
 }
 
-function sessionSecret(env) {
-  return env.SESSION_SECRET || 'insecure-dev-secret-change-me';
+const NO_SECRET_MSG = '服务端未配置 SESSION_SECRET（至少 16 位），请运行 wrangler secret put SESSION_SECRET';
+
+/**
+ * 只认环境变量里的密钥，绝不回落到仓库里的默认值。
+ * 没有密钥时返回 null，调用方必须显式拒绝，而不是拿弱密钥继续签发/验证令牌。
+ */
+function validSecret(v) {
+  return v && String(v).length >= 16 ? String(v) : null;
 }
 
-/** 每个监控项一个不可猜测的 hit key，不需要存库，轮换 SESSION_SECRET 即全部失效 */
-async function hitKeyFor(env, id) {
-  const full = await hmacSign(sessionSecret(env), `hit.${id}`);
+function sessionSecret(env) {
+  return validSecret(env.SESSION_SECRET);
+}
+
+/** 预置的下一代密钥：设了它，新建/重建的远端 job 就已经用新 key 了 */
+function nextSecret(env) {
+  return validSecret(env.SESSION_SECRET_NEXT);
+}
+
+async function hitKeyWith(secret, id) {
+  const full = await hmacSign(secret, `hit.${id}`);
   return full.slice(0, 24);
 }
 
+/**
+ * 每个监控项一个不可猜测的 hit key，不需要存库。
+ *
+ * 轮换 SESSION_SECRET 会让所有远端 job 里存的 k 失效。CF 的 secret 是只写不可读的，
+ * 谁也不知道线上那串旧值，所以不能靠「把旧值留着当 PREV」来过渡。做法反过来：
+ * 先把「下一代」密钥预置成 SESSION_SECRET_NEXT，让新建/重建的 job 直接用新 key，
+ * 全部换完再把 SESSION_SECRET 换成同一个值、删掉 NEXT —— 全程不需要知道旧值。
+ */
+async function hitKeyFor(env, id) {
+  const secret = nextSecret(env) || sessionSecret(env);
+  if (!secret) throw new Error(NO_SECRET_MSG);
+  return hitKeyWith(secret, id);
+}
+
+/** 验签：当前密钥 + 预置的下一代，重建过渡期内都算通过 */
+async function hitKeyMatches(env, id, key) {
+  if (!key) return false;
+  const secrets = [env.SESSION_SECRET, env.SESSION_SECRET_NEXT].map(validSecret).filter(Boolean);
+  for (const secret of secrets) {
+    if (await safeEqual(key, await hitKeyWith(secret, id))) return true;
+  }
+  return false;
+}
+
 async function makeSessionToken(env) {
+  const secret = sessionSecret(env);
+  if (!secret) throw new Error(NO_SECRET_MSG);
   const exp = Date.now() + SESSION_TTL_MS;
-  const sig = await hmacSign(sessionSecret(env), `session.${exp}`);
+  const sig = await hmacSign(secret, `session.${exp}`);
   return `${exp}.${sig}`;
 }
 
 async function verifySessionToken(env, raw) {
+  const secret = sessionSecret(env);
+  if (!secret) return false;
   if (!raw || typeof raw !== 'string') return false;
   const idx = raw.lastIndexOf('.');
   if (idx <= 0) return false;
   const exp = Number(raw.slice(0, idx));
   if (!Number.isFinite(exp) || exp < Date.now()) return false;
-  const expect = await hmacSign(sessionSecret(env), `session.${exp}`);
+  const expect = await hmacSign(secret, `session.${exp}`);
   return safeEqual(raw.slice(idx + 1), expect);
 }
 
@@ -174,6 +251,13 @@ const SCHEMA = [
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
   )`,
+  // 登录限流：按 key 原子累加（'global' 或 'ip:<hash>'），避免读-改-写竞态
+  `CREATE TABLE IF NOT EXISTS login_throttle (
+    key      TEXT PRIMARY KEY,
+    fails    INTEGER NOT NULL DEFAULT 0,
+    first_ts INTEGER NOT NULL DEFAULT 0,
+    last_ts  INTEGER NOT NULL DEFAULT 0
+  )`,
 ];
 
 /** 老库补列：SQLite 没有 ADD COLUMN IF NOT EXISTS，只能先查 PRAGMA */
@@ -214,7 +298,7 @@ async function ensureSchema(env) {
 async function telegramConfig(env) {
   const chatId = (await cfgGet(env, 'tg_chat_id', '')) || env.TG_CHAT_ID || '';
   const botToken = (await cfgGet(env, 'tg_bot_token', '')) || env.TG_BOT_TOKEN || '';
-  const pushEnabled = (await cfgGet(env, 'tg_push_enabled', true)) !== false;
+  const pushEnabled = asBool(await cfgGet(env, 'tg_push_enabled', true), true);
   return { chatId, botToken, pushEnabled, configured: Boolean(chatId && botToken) };
 }
 
@@ -223,7 +307,9 @@ async function sendTelegram(env, text, { force = false } = {}) {
   if (!configured) return { sent: false, reason: '未配置 Bot Token 或 Chat ID' };
   if (!pushEnabled && !force) return { sent: false, reason: 'disabled' };
   try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    // 域名可配置：本地 e2e 用假 Telegram 服务，生产环境不设就走官方
+    const tgBase = (env.TG_API_BASE || 'https://api.telegram.org').replace(/\/$/, '');
+    const res = await fetch(`${tgBase}/bot${botToken}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true }),
@@ -243,7 +329,50 @@ async function sendTelegram(env, text, { force = false } = {}) {
  * 鉴权
  * ------------------------------------------------------------------ */
 
+/** 原子 +1 并返回最新计数（单条 UPSERT ... RETURNING，并发不会丢计数） */
+async function bumpThrottle(env, key, now) {
+  const res = await env.DB.prepare(
+    `INSERT INTO login_throttle (key, fails, first_ts, last_ts) VALUES (?1, 1, ?2, ?2)
+     ON CONFLICT(key) DO UPDATE SET fails = fails + 1, last_ts = ?2
+     RETURNING fails, first_ts, last_ts`,
+  )
+    .bind(key, now)
+    .all();
+  return (res.results || [])[0] || { fails: 1, first_ts: now, last_ts: now };
+}
+
+async function readThrottle(env, key) {
+  return env.DB.prepare('SELECT fails, first_ts, last_ts FROM login_throttle WHERE key = ?').bind(key).first();
+}
+
+async function clearThrottle(env, key) {
+  await env.DB.prepare('DELETE FROM login_throttle WHERE key = ?').bind(key).run();
+}
+
+/** 校验 Turnstile token；未配置 secret 时返回 null 表示"不启用" */
+async function verifyTurnstile(env, token, ip) {
+  const secret = env.TURNSTILE_SECRET;
+  if (!secret) return null;
+  if (!token) return false;
+  const url = env.TURNSTILE_VERIFY_URL || 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret, response: token, remoteip: ip }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await res.json().catch(() => ({}));
+    return data?.success === true;
+  } catch (e) {
+    console.error('turnstile verify failed', e?.message);
+    return false;
+  }
+}
+
 async function requireAuth(c, next) {
+  // 没配密钥时一律 500：绝不用仓库里的默认串继续验证令牌
+  if (!sessionSecret(c.env)) return c.json({ error: NO_SECRET_MSG }, 500);
   if (!(await verifySessionToken(c.env, getCookie(c, 'aas_session')))) {
     return c.json({ error: '未授权访问' }, 401);
   }
@@ -251,23 +380,58 @@ async function requireAuth(c, next) {
 }
 
 app.post('/api/login', async (c) => {
-  const body = await c.req.json().catch(() => ({}));
-  const { username, password } = body || {};
-  const now = Date.now();
-
-  const lock = (await cfgGet(c.env, 'login_lock', null)) || { fails: 0, until: 0 };
-  if (lock.until > now) {
-    return c.json({ error: `尝试次数过多，请 ${Math.ceil((lock.until - now) / 1000)} 秒后再试` }, 429);
-  }
+  // 没有密钥就不能签发令牌（不回落默认值）
+  if (!sessionSecret(c.env)) return c.json({ error: NO_SECRET_MSG }, 500);
 
   const expectedPass = c.env.ADMIN_PASSWORD || '';
   if (!expectedPass) return c.json({ error: '服务端未设置 ADMIN_PASSWORD' }, 500);
+
+  const body = await c.req.json().catch(() => ({}));
+  const { username, password } = body || {};
+  const now = Date.now();
+  const ip = clientIp(c);
+  const ipKey = `ip:${(await sha256Hex(ip)).slice(0, 24)}`;
+
+  /* 第一层：单 IP 硬限。只影响这个来源，别人（包括管理员）不受牵连。 */
+  const ipRow = await readThrottle(c.env, ipKey);
+  if (ipRow && ipRow.fails >= IP_FAIL_LIMIT) {
+    const until = (ipRow.last_ts || 0) + IP_LOCK_MS;
+    if (until > now) {
+      const retryAfter = Math.ceil((until - now) / 1000);
+      return c.json({ error: `该来源尝试次数过多，请 ${retryAfter} 秒后再试`, retryAfter }, 429);
+    }
+    await clearThrottle(c.env, ipKey);
+  }
+
+  /* 第二层：全局层不做硬锁，只做挑战升级。
+     计数是全局的，换 IP 也清不掉；但正常管理员最多多等几秒或过一次验证，不会被锁死。 */
+  const globalRow = await readThrottle(c.env, 'global');
+  let globalFails = globalRow?.fails || 0;
+  if (globalRow && now - (globalRow.first_ts || 0) > GLOBAL_WINDOW_MS) {
+    await clearThrottle(c.env, 'global');
+    globalFails = 0;
+  }
+
+  if (globalFails >= GLOBAL_FAIL_SOFT_LIMIT) {
+    if (c.env.TURNSTILE_SECRET && c.env.TURNSTILE_SITE_KEY) {
+      const passed = await verifyTurnstile(c.env, body?.turnstileToken, ip);
+      if (!passed) return c.json({ error: '需要完成人机验证', challenge: true }, 403);
+    } else {
+      // 没接 Turnstile 时退化为递增延迟，同样不区分 IP，所以换 IP 绕不开
+      const over = Math.min(globalFails - GLOBAL_FAIL_SOFT_LIMIT, 4);
+      const cap = Number(c.env.LOGIN_DELAY_MAX_MS) || GLOBAL_MAX_DELAY_MS;
+      const delay = Math.min(cap, 500 * 2 ** over);
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
 
   const okUser = await safeEqual(username, c.env.ADMIN_USERNAME || 'admin');
   const okPass = await safeEqual(password, expectedPass);
 
   if (okUser && okPass) {
-    await cfgSet(c.env, 'login_lock', { fails: 0, until: 0 });
+    // 成功即清掉本 IP 的失败计数，并解除全局挑战
+    await clearThrottle(c.env, ipKey);
+    await clearThrottle(c.env, 'global');
     const token = await makeSessionToken(c.env);
     setCookie(c, 'aas_session', token, {
       httpOnly: true,
@@ -279,10 +443,21 @@ app.post('/api/login', async (c) => {
     return c.json({ success: true });
   }
 
-  const fails = (lock.fails || 0) + 1;
-  const until = fails >= MAX_LOGIN_FAILS ? now + LOGIN_LOCK_MS : 0;
-  await cfgSet(c.env, 'login_lock', { fails: until ? 0 : fails, until });
+  // 失败：IP 与全局各自原子 +1（UPSERT，不存在读-改-写窗口）
+  await bumpThrottle(c.env, ipKey, now);
+  await bumpThrottle(c.env, 'global', now);
   return c.json({ error: '用户名或密码错误' }, 401);
+});
+
+/** 登录页用：是否需要人机验证、Turnstile site key（都是公开信息） */
+app.get('/api/auth-config', async (c) => {
+  const globalRow = await readThrottle(c.env, 'global');
+  const enabled = Boolean(c.env.TURNSTILE_SECRET && c.env.TURNSTILE_SITE_KEY);
+  const required = Boolean(globalRow && globalRow.fails >= GLOBAL_FAIL_SOFT_LIMIT && enabled);
+  return c.json({
+    turnstileSiteKey: enabled ? c.env.TURNSTILE_SITE_KEY : null,
+    challengeRequired: required,
+  });
 });
 
 app.post('/api/logout', async (c) => {
@@ -291,6 +466,7 @@ app.post('/api/logout', async (c) => {
 });
 
 app.get('/api/session', async (c) => {
+  if (!sessionSecret(c.env)) return c.json({ error: NO_SECRET_MSG }, 500);
   const authed = await verifySessionToken(c.env, getCookie(c, 'aas_session'));
   return c.json({ authenticated: authed });
 });
@@ -1022,6 +1198,47 @@ app.post('/api/monitors/:id/rebuild', requireAuth, async (c) => {
 });
 
 /** 删除远端孤儿任务（本站已无对应监控项） */
+/** 轮换 SESSION_SECRET 后，把全部 /api/hit 回调任务的 k 换成新密钥 */
+app.post('/api/cron/rebuild-all', requireAuth, async (c) => {
+  if (!sessionSecret(c.env)) return c.json({ error: NO_SECRET_MSG }, 500);
+  if (!hasCronApi(c.env)) return c.json({ error: '未配置 CRONJOB_API_KEY' }, 400);
+
+  const origin = new URL(c.req.url).origin;
+  const { results } = await c.env.DB.prepare(
+    "SELECT * FROM monitors WHERE trigger_mode = 'cronjob' AND job_id IS NOT NULL ORDER BY id",
+  ).all();
+  const client = createClient(c.env);
+  const rebuilt = [];
+  const failed = [];
+
+  for (const row of results || []) {
+    try {
+      const monitor = {
+        id: row.id,
+        name: row.name,
+        url: row.url,
+        enabled: Boolean(row.enabled),
+        timeout: row.timeout,
+        retryCount: row.retry_count ?? 0,
+        retryInterval: row.retry_interval ?? 3,
+        schedule: JSON.parse(row.schedule_json || '{}'),
+      };
+      await client.updateJob(row.job_id, buildJobPayload({ ...monitor, hitKey: await hitKeyFor(c.env, row.id) }, origin));
+      rebuilt.push({ id: row.id, jobId: row.job_id });
+    } catch (e) {
+      failed.push({ id: row.id, jobId: row.job_id, error: e.message });
+    }
+  }
+
+  return c.json({
+    success: failed.length === 0,
+    total: (results || []).length,
+    rebuilt: rebuilt.length,
+    failed,
+    nextSecretInUse: Boolean(nextSecret(c.env)),
+  });
+});
+
 app.delete('/api/cron/jobs/:jobId', requireAuth, async (c) => {
   const jobId = Number(c.req.param('jobId'));
   if (!jobId) return c.json({ error: '缺少 jobId' }, 400);
@@ -1044,6 +1261,8 @@ async function settingsPayload(env) {
   return {
     showUrl: (await cfgGet(env, 'status_show_url', '1')) === '1',
     cronApi: hasCronApi(env),
+    // 过渡期：NEXT 已设 = 新 key 已经生效、等着把主密钥换成它
+    secretNextSet: Boolean(nextSecret(env)),
     telegram: {
       chatId: tg.chatId,
       configured: tg.configured,
@@ -1076,7 +1295,9 @@ app.post('/api/settings', requireAuth, async (c) => {
     await c.env.DB.prepare('DELETE FROM config WHERE key = ?').bind('tg_bot_token').run();
   }
   if (typeof body?.tgPushEnabled === 'boolean') {
-    await cfgSet(c.env, 'tg_push_enabled', body.tgPushEnabled ? 'true' : 'false');
+    // 存布尔值：早期这里存的是字符串 'true'/'false'，JSON 序列化后读回来是字符串，
+    // 与 false 比较永远不等，导致开关关不掉（见 asBool 的兼容处理）
+    await cfgSet(c.env, 'tg_push_enabled', body.tgPushEnabled);
   }
 
   return c.json({ success: true, ...(await settingsPayload(c.env)) });
@@ -1112,7 +1333,7 @@ async function handleResult(env, row, result, source) {
             `⏱ ${result.duration} ms\n🕐 ${hkString(result.checkedAt)}`,
         );
       }
-    } else if (result.ok && wasOk === false) {
+    } else if (result.ok && wasOk === false && row.alert) {
       await sendTelegram(
         env,
         `🟢 <b>已恢复</b>\n\n📌 <b>${escapeHtml(row.name)}</b>\n🌐 ${escapeHtml(row.url)}\n` +
@@ -1124,15 +1345,65 @@ async function handleResult(env, row, result, source) {
   }
 }
 
-/** CF 触发：每分钟 tick 一次，把 cron 命中当前分钟的监控并发跑掉 */
+/**
+ * CF 触发：每分钟 tick 一次。
+ *
+ * 命中数超过单轮上限时不静默丢弃，而是写进 config 的 cf_pending 队列顺延到下一分钟，
+ * 下一轮优先执行队列里的（按原定时间先进先出），保证不会有人永远排不上。
+ */
 async function runCfChecks(env, at = new Date()) {
+  const now = at.getTime();
+
+  const pendingRaw = await cfgGet(env, 'cf_pending', []);
+  const pending = new Map(); // id -> 原定执行时间
+  for (const p of Array.isArray(pendingRaw) ? pendingRaw : []) {
+    const id = Number(p?.id);
+    if (Number.isInteger(id) && id > 0) pending.set(id, Number(p?.at) || 0);
+  }
+
   const { results } = await env.DB.prepare(
     "SELECT * FROM monitors WHERE trigger_mode = 'cf' AND enabled = 1 ORDER BY id",
   ).all();
-  const due = (results || [])
-    .filter((row) => cronMatches(row.cron, at, row.timezone || DEFAULT_TZ))
-    .slice(0, CF_MAX_PER_TICK);
-  if (!due.length) return 0;
+  const byId = new Map((results || []).map((r) => [r.id, r]));
+
+  // 本轮新命中的排到队尾；已在队列里的保留原定时间，保证先来先跑
+  for (const row of results || []) {
+    if (cronMatches(row.cron, at, row.timezone || DEFAULT_TZ) && !pending.has(row.id)) {
+      pending.set(row.id, now);
+    }
+  }
+
+  // 已删除 / 暂停 / 改了触发方式的不再排
+  for (const id of [...pending.keys()]) if (!byId.has(id)) pending.delete(id);
+
+  const queue = [...pending.entries()].sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+  const stale = queue.filter(([, ts]) => now - ts > CF_PENDING_TTL_MS).map(([id]) => id);
+  if (stale.length) {
+    for (const id of stale) pending.delete(id);
+    console.warn(`cf tick：丢弃 ${stale.length} 个超过 1 小时未执行的陈旧任务`);
+  }
+
+  const ordered = [...pending.entries()].sort((a, b) => a[1] - b[1] || a[0] - b[0]).map(([id]) => id);
+  const runIds = ordered.slice(0, CF_MAX_PER_TICK);
+  const restIds = ordered.slice(CF_MAX_PER_TICK);
+
+  if (restIds.length) {
+    const kept = restIds.slice(0, CF_PENDING_MAX).map((id) => ({ id, at: pending.get(id) }));
+    const dropped = restIds.length - kept.length;
+    if (dropped > 0) {
+      console.error(`cf_pending 超过上限 ${CF_PENDING_MAX}，丢弃 ${dropped} 个（CF 监控太多或 cron 过于密集）`);
+    }
+    console.warn(
+      `cf tick ${at.toISOString()}：本轮执行 ${runIds.length} 个，积压 ${restIds.length} 个顺延到下一分钟`,
+    );
+    await cfgSet(env, 'cf_pending', kept);
+  } else if (pendingRaw.length) {
+    await cfgSet(env, 'cf_pending', []);
+  }
+
+  if (!runIds.length) return 0;
+
+  const due = runIds.map((id) => byId.get(id)).filter(Boolean);
 
   // 免费版 Workers 同时打开的连接数有限，分批跑，别一次开几十个连接
   const BATCH = 5;
@@ -1174,23 +1445,41 @@ async function markMissingJobs(env) {
  * 检查入口（cron-job.org 调用）
  * ------------------------------------------------------------------ */
 
+/**
+ * cron-job.org 的回调入口。
+ *
+ * 一律返回 200：cron-job.org 对连续非 2xx 的 job 会自动停用，
+ * 真出问题时用 body.ok=false + error 表达，日志里留痕，别让远端把 job 关掉。
+ */
 app.get('/api/hit', async (c) => {
   const id = Number(c.req.query('id'));
   const key = c.req.query('k') || '';
-  if (!Number.isFinite(id) || id <= 0) return c.json({ ok: false, error: 'bad id' }, 400);
 
-  const expected = await hitKeyFor(c.env, id);
-  if (!(await safeEqual(key, expected))) return c.json({ ok: false, error: 'forbidden' }, 403);
+  if (!Number.isFinite(id) || id <= 0) {
+    console.warn('hit: 非法 id', c.req.query('id'));
+    return c.json({ ok: false, error: 'bad id' });
+  }
+
+  let matched = false;
+  try {
+    matched = await hitKeyMatches(c.env, id, key);
+  } catch (e) {
+    console.error('hit: 验签异常', e?.message);
+    return c.json({ ok: false, error: 'server misconfigured' });
+  }
+  if (!matched) {
+    console.warn('hit: 验签失败', id);
+    return c.json({ ok: false, error: 'forbidden' });
+  }
 
   const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
-  if (!row) return c.json({ ok: false, error: 'not found' }, 404);
+  if (!row) return c.json({ ok: false, error: 'not found' });
   if (!row.enabled) return c.json({ ok: true, skipped: 'disabled' });
 
   const monitor = checkInputFromRow(row);
   const result = await runCheckWithRetry(monitor);
   await handleResult(c.env, row, result, 'cron-job.org');
 
-  // 永远返回 200：cron-job.org 连续失败会自动停用 job，告警交给本站
   return c.json({ ok: result.ok, status: result.status, duration: result.duration, attempts: result.attempts });
 });
 

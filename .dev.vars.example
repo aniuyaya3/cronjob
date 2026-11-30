@@ -9,6 +9,14 @@ SESSION_SECRET = "openssl rand -hex 32 生成一串贴这里"
 # 本地测试不想调真实 API，可以指向假服务：CRON_API_BASE = "http://127.0.0.1:8792"
 CRONJOB_API_KEY = ""
 
+# 可选：轮换 SESSION_SECRET 时预置的下一代密钥（先设它 → 重建远端任务 → 再换主密钥）
+# SESSION_SECRET_NEXT = ""
+
+# 可选：登录人机验证（两个都填才启用）
+# TURNSTILE_SECRET = ""
+# TURNSTILE_SITE_KEY = ""
+
 # 可选：Telegram 告警
 # TG_CHAT_ID = ""
 # TG_BOT_TOKEN = ""
+# 本地跑 e2e 时可指向假服务：TG_API_BASE = "http://127.0.0.1:8794"
