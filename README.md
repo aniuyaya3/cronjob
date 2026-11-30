@@ -112,7 +112,7 @@ cron-job.org 只看到 `https://你的worker/api/hit?id=3&k=<签名>`，看不�
 
 ## 部署
 
-### 0. 准备
+###  准备
 
 - 一个 Cloudflare 账号（免费版够用）
 - 一个 [cron-job.org](https://cron-job.org) 账号（免费；只用 CF 定时模式可以不注册）
