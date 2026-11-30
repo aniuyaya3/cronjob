@@ -61,29 +61,6 @@
 - **纳管已有任务**：可「仅纳管」（远端一个字不改），也可「接管并统计」（把远端 URL 改成经本站 `/api/hit`），随时能「改回直连」
 - 每天 03:00 自动核对 cron-job.org，04:00 清理旧记录
 
-### 告警
-
-- 只在状态跃迁时推送：正常 → 失败推一条，恢复再推一条，故障持续期间不重复（不按固定冷却，与检查间隔无关）
-- 发送失败不丢：留一条待发记录，由每分钟的 Cron Trigger 补发，1 小时周期的任务也是最多等一分钟
-- 设置页填 Bot Token + Chat ID，存 D1，接口只回掩码；带「发送测试消息」按钮
-- 可全局关闭推送；单个监控也能设 `alert=false`，故障和恢复都静默
-
-### 界面
-
-- **公开状态页**：状态标在左、标题紧随其后、成功率与响应时间靠右；下面是最近 40 次检查的心跳条
-- **标题即链接**：开启「显示目标域名」后，标题本身变成指向目标站的链接（不额外显示域名文本）；关闭后只显示名称和状态，不暴露监控地址
-- **管理页**：增删改、暂停/启用、立即测试、cron 表达式预设、拖拽排序、批量删除
-- 深色 / 浅色主题，跟随系统或手动切换
-- 登录页不预填用户名；支持 Cloudflare Turnstile
-
-### 安全
-
-- 密码常数时间比较；登录失败按单 IP（5 次 / 5 分钟）+ 全局（10 次触发人机验证）双重计数，D1 原子累加，换 IP / 并发撞库都洗不掉
-- HMAC 签名的无状态会话 cookie（7 天），没有服务端 session 表
-- `SESSION_SECRET` 缺失或短于 16 位时，登录和所有需鉴权接口直接 500，不退回默认串
-- `/api/hit` 用 HMAC 派生 key 验签；验签失败也返回 200 + `ok:false`，避免 cron-job.org 自动停用 job
-- 目标站 URL 不出现在 cron-job.org 的任务里
-- 密钥轮换支持 `SESSION_SECRET_NEXT` 无空窗过渡，详见[密钥轮换](#密钥轮换)
 
 ---
 
@@ -130,35 +107,7 @@ cron-job.org 只看到 `https://你的worker/api/hit?id=3&k=<签名>`，看不�
  DB
 ```
 
-### 3. 设置 secrets 选择密钥方式
-
-```bash
-npx wrangler secret put ADMIN_PASSWORD      # 登录密码，自己定
-npx wrangler secret put SESSION_SECRET      # openssl rand -hex 32
-npx wrangler secret put CRONJOB_API_KEY     # 第 1 步复制的 key
-```
-
-Telegram 告警可以不设 secret —— 登录后在 **设置 → Telegram 通知** 里填 Bot Token 和 Chat ID 即可（存 D1 的 `config` 表）。想用环境变量也行：`TG_CHAT_ID`、`TG_BOT_TOKEN`，DB 里的值优先。
-
-登录人机验证（可选，防撞库）：在 Cloudflare Turnstile 建一个站点，然后
-
-```bash
-npx wrangler secret put TURNSTILE_SECRET     # Turnstile 的 secret key
-npx wrangler secret put TURNSTILE_SITE_KEY   # 站点 key，登录页用它渲染组件
-```
-
-两个都设了才会启用。不设也能跑，只是同一来源失败 5 次锁 5 分钟、全局失败累计到 10 次后只能等冷却。
-
-### 4. 部署
-
-**方式 A：命令行**
-
-```bash
-npx wrangler login     # 只需一次
-npx wrangler deploy
-```
-
-**方式 B：Cloudflare Workers Builds（Git 自动部署）**
+**方式：Cloudflare Workers Builds（Git 自动部署）**
 
 在 Cloudflare 控制台 → Workers & Pages → 创建 → 连接 Git 仓库，构建设置：
 
@@ -167,14 +116,6 @@ npx wrangler deploy
 | Build command | `npm install` |
 | Deploy command | `npx wrangler deploy` |
 
-`wrangler.toml` 必须提交到仓库（CF 构建需要它）；secrets 在控制台 **Settings → Variables and Secrets** 里配，或继续用 `wrangler secret put`。之后每次 push 到 `main` 都会自动构建部署。
-
-### 5. 自检
-
-```bash
-sh scripts/preflight.sh          # 检查配置是否填全
-npx wrangler tail                # 看实时日志
-```
 
 管理页点「同步 cron-job.org」可以核对本地与远端是否一致（消耗 1 次 API 配额），缺失的能一键重建，外部任务可以「仅纳管」或「接管并统计」。
 
