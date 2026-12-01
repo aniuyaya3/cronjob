@@ -55,23 +55,6 @@
       <br><b>新建监控</b> · cron 预设、重试、期望状态码、关键字
     </td>
   </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/settings.jpg" alt="设置">
-      <br><b>设置</b> · Telegram 推送、运行信息、密钥状态
-    </td>
-    <td width="50%" valign="top">
-      <br>
-      <b>还有一些细节</b>
-      <ul align="left">
-        <li>右上角太阳 / 月亮图标切换明暗主题</li>
-        <li>状态页没有登录按钮，只有一个盾牌图标通往 <code>/admin</code></li>
-        <li>手机端自适应，卡片自动堆叠</li>
-        <li>心跳条：绿 = 当天全正常，黄 = 部分失败，红 = 全挂，深灰 = 没数据</li>
-        <li>设置页可关掉「显示目标域名」，公开状态页只露名称和状态</li>
-      </ul>
-    </td>
-  </tr>
 </table>
 
 ---
