@@ -68,6 +68,7 @@
 - 内容关键字校验、超时设置（默认 15 秒）
 - **失败重试**：0–5 次、间隔 1–30 秒，避免一次网络抖动就记故障（最终耗时和尝试次数都会记录）
 - 每个监控独立 cron 表达式和时区（默认 `Asia/Shanghai`）
+- 成功率 = 心跳条上最近 40 次检查的正常占比（同一批数据，分子分母都会返回），响应时间取这 40 次的平均
 - 检查记录保留 90 天，每天 04:00 自动清理
 
 ### 调度：三种模式，逐项可选
@@ -255,7 +256,7 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/status` | 状态页数据（公开） |
+| `GET` | `/api/status` | 状态页数据（公开）；每项含 `heartbeat`（最近 40 次）、`rate` / `rateOk` / `rateTotal`（成功率与分子分母）、`rateMs`（这 40 次的平均耗时） |
 | `GET` | `/api/auth-config` | 登录页读取 Turnstile site key / 是否需要挑战 |
 | `GET` | `/api/session` | 当前登录状态 |
 | `POST` | `/api/login` | 登录，下发 `aas_session` cookie |
