@@ -10,7 +10,7 @@
 [![tests](https://img.shields.io/badge/tests-42%20unit%20%2B%2083%20e2e-brightgreen)](#测试)
 [![GitHub stars](https://img.shields.io/github/stars/aniuyaya3/cronjob?style=social)](https://github.com/aniuyaya3/cronjob/stargazers)
 
-[功能](#功能) · [快速开始](#快速开始) · [部署](#部署) · [配置](#配置) · [API](#api) · [安全](#安全) · [FAQ](#faq)
+[界面](#界面) · [功能](#功能) · [部署](#部署) · [配置](#配置) · [API](#api) · [FAQ](#faq)
 
 </div>
 
@@ -38,6 +38,44 @@
 
 ---
 
+## 界面
+
+**状态页**（公开）：每个监控一条 40 格心跳，悬停看当天成功率；顶部是四项汇总，30 秒自动刷新。
+
+![状态页](docs/status.jpg)
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/console.jpg" alt="控制台">
+      <br><b>控制台</b> · 拖拽排序、批量删除、测试 / 暂停 / 编辑
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/new-monitor.jpg" alt="新建监控">
+      <br><b>新建监控</b> · cron 预设、重试、期望状态码、关键字
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/settings.jpg" alt="设置">
+      <br><b>设置</b> · Telegram 推送、运行信息、密钥状态
+    </td>
+    <td width="50%" valign="top">
+      <br>
+      <b>还有一些细节</b>
+      <ul align="left">
+        <li>右上角太阳 / 月亮图标切换明暗主题</li>
+        <li>状态页没有登录按钮，只有一个盾牌图标通往 <code>/admin</code></li>
+        <li>手机端自适应，卡片自动堆叠</li>
+        <li>心跳条：绿 = 当天全正常，黄 = 部分失败，红 = 全挂，深灰 = 没数据</li>
+        <li>设置页可关掉「显示目标域名」，公开状态页只露名称和状态</li>
+      </ul>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## 功能
 
 ### 监控
@@ -61,6 +99,12 @@
 - **纳管已有任务**：可「仅纳管」（远端一个字不改），也可「接管并统计」（把远端 URL 改成经本站 `/api/hit`），随时能「改回直连」
 - 每天 03:00 自动核对 cron-job.org，04:00 清理旧记录
 
+### 告警
+
+- **只在状态跃迁时推送**：正常 → 失败推一条，失败 → 恢复再推一条，持续故障期间不重复轰炸
+- **送达有兜底**：发送当次失败会立刻重试（0 / 1.5 / 4 秒），仍失败就留在队列里，由每分钟的定时任务补发，最多晚 1 分钟
+- 可全局关闭推送；单个监控的 `alert` 关掉后，故障和恢复都不推
+- 告警延迟下限就是检查间隔 —— 5 分钟一次就是最坏 5 分钟发现，这是监控本身的性质，跟推送逻辑无关
 
 ---
 
@@ -85,38 +129,75 @@ Workers 没有常驻进程，`setInterval` / `node-cron` 那套在这里跑不�
 
 cron-job.org 只看到 `https://你的worker/api/hit?id=3&k=<签名>`，看不到被监控的站点。`k = HMAC(SESSION_SECRET, "hit.<id>")`，猜不出来；换掉 `SESSION_SECRET` 会让旧 `k` 失效，所以轮换要按下面的步骤走过渡。
 
-
 ---
 
 ## 部署
 
-###  准备
+### 准备
 
 - 一个 Cloudflare 账号（免费版够用）
 - 一个 [cron-job.org](https://cron-job.org) 账号（免费；只用 CF 定时模式可以不注册）
 - Node.js 18+
 
-### 1. 拿 cron-job.org 的 API key
+### 1. 建 D1 库
+
+```bash
+npx wrangler d1 create cron
+```
+
+把输出里的 `database_id` 填进 `wrangler.toml` 的 `[[d1_databases]]`（仓库里那个是我自己的库，直接用会报错）。然后建表：
+
+```bash
+npm run db:init          # = wrangler d1 execute cron --remote --file=schema.sql
+```
+
+Worker 首次请求也会自动补表（`ensureSchema`），这一步只是保险，跳过也能跑。
+
+### 2. 设置 secrets
+
+```bash
+npx wrangler secret put ADMIN_PASSWORD      # 登录密码
+npx wrangler secret put SESSION_SECRET      # openssl rand -hex 32
+npx wrangler secret put CRONJOB_API_KEY     # 用 cron-job.org 时必填，可留到后面再设
+```
+
+`ADMIN_USERNAME` 默认 `admin`，要改就在控制台加变量，别写进 `wrangler.toml`（原因见[配置](#配置)）。
+
+### 3. 拿 cron-job.org 的 API key（可选）
 
 登录 cron-job.org → 右上角 **Settings** → **API key** → 复制。
 
 > 这个 key 有全部 job 的读写权限，只存在 Worker 的 secret 里，不要提交到仓库。
 
-### 2. 建 D1 库
-```
- DB
+### 4. 部署
+
+```bash
+npm install
+npm run deploy
 ```
 
-**方式：Cloudflare Workers Builds（Git 自动部署）**
+部署完打开 `https://<你的 worker 域名>/login` 登录。控制台里能看到 Worker 域名，也可以用 `wrangler dev` 先在本地跑。
 
-在 Cloudflare 控制台 → Workers & Pages → 创建 → 连接 Git 仓库，构建设置：
+### 5. 添加第一个监控
+
+1. 打开 `/login`，用户名默认 `admin`，密码是 `ADMIN_PASSWORD`
+2. 新建监控：名称、目标 URL、cron 表达式（有预设）、超时、期望状态码、可选关键字
+3. 选调度方式：
+   - **cron-job.org 定时**（默认）：保存时自动在 cron-job.org 建 job
+   - **CF 定时**：不碰 cron-job.org，由 Worker 每分钟派发
+   - **直连 cron-job.org**：仅纳管已有任务
+4. 保存后回状态页就能看到心跳条；点「立即测试」可以先手动跑一次
+
+### 可选：Git 自动部署（Workers Builds）
+
+不想每次手动 deploy，就在 Cloudflare 控制台 → Workers & Pages → 创建 → 连接 Git 仓库：
 
 | 项 | 值 |
 | --- | --- |
 | Build command | `npm install` |
 | Deploy command | `npx wrangler deploy` |
 
-管理页点「同步 cron-job.org」可以核对本地与远端是否一致（消耗 1 次 API 配额），缺失的能一键重建，外部任务可以「仅纳管」或「接管并统计」。
+之后 push 到 `main` 就自动构建部署。注意这种方式**必须**让仓库里带着 `wrangler.toml`（构建机读它拿入口、绑定和 cron），所以那份文件不能转私有，`database_id` 也会随仓库公开 —— 它是资源标识不是密钥。
 
 ### 密钥轮换
 
@@ -144,17 +225,6 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 
 注意：重建走的是 cron-job.org 的 `PATCH /jobs/:id`，**每个 job 消耗 1 次 API 配额**（免费版 100 次/天），且一次请求内的子请求数有上限（免费版 50），job 特别多时按批点几次，或逐个「重建任务」。
 
-
-### 添加第一个监控
-
-1. 打开 `/login`，用户名默认 `admin`，密码是 `ADMIN_PASSWORD`
-2. 新建监控：名称、目标 URL、cron 表达式（有预设）、超时、期望状态码、可选关键字
-3. 选调度方式：
-   - **cron-job.org 定时**（默认）：保存时自动在 cron-job.org 建 job
-   - **CF 定时**：不碰 cron-job.org，由 Worker 每分钟派发
-   - **直连 cron-job.org**：仅纳管已有任务
-4. 保存后回状态页就能看到心跳条；点「立即测试」可以先手动跑一次
-
 ### 页面
 
 - `/` 状态页：所有监控项的心跳条，鼠标悬停看当天成功率。**没有登录按钮**，右上角只有一个盾牌图标通往 `/admin`（未登录会跳 `/login`）
@@ -171,6 +241,7 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 3. 设置页填入，点「发送测试消息」验证
 4. 可全局关闭推送；单个监控的 `alert` 关掉后，故障和恢复都不推
 
+---
 
 ## 配置
 
@@ -304,9 +375,32 @@ npm test          # 42 项：cron 解析/回写/描述、请求体、状态码�
 npm run test:e2e  # 83 项：真 workerd + 真 D1 + 假 cron-job.org / Telegram / Turnstile + 假靶站
 ```
 
-
 ---
 
+## FAQ
+
+**免费额度真的够用吗？**
+够。10 个站每 5 分钟一次约 2880 次检查/天，占 Workers 免费额度的 3%、D1 写入的 6%。cron-job.org 的 API 配额只在点按钮时消耗，定时执行不消耗。
+
+**能监控多少个站？**
+技术上没有硬限制，CF 定时模式每分钟最多派发 20 个，更多就排队顺延；实际瓶颈是免费额度和自己的运维耐心。
+
+**为什么不用 CF 的 cron 直接写死频率？**
+`wrangler.toml` 里的 cron 是部署时固定的。这里只用一条 `* * * * *`，Worker 每分钟醒来后自己按各监控的 cron 命中派发，所以每个监控可以有独立的频率和时区。
+
+**故障了多久会收到 Telegram？**
+最长一个检查间隔（比如 5 分钟）加推送耗时。推送失败会自动重试并在 1 分钟内补发。
+
+**cron-job.org 上的 job 被删了怎么办？**
+控制台点「同步 cron-job.org」，被删的会标记「远端任务已消失」，点「重建」即可，本地历史保留。
+
+**换 `SESSION_SECRET` 会不会让监控全挂？**
+按[密钥轮换](#密钥轮换)的顺序走（先预置 NEXT → 重建远端任务 → 再换主密钥），全程没有失效窗口。
+
+**能私有部署 / 自建域名吗？**
+可以。`workers_dev = true` 时可先用 `*.workers.dev`，之后在 CF 里绑自定义域即可。
+
+---
 
 ## License
 
