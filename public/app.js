@@ -23,6 +23,7 @@ const ICON = {
   alert: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 20h19L12 3z"/><path d="M12 9v5M12 17.5v.5"/></svg>`,
   shield: `<svg width="17" height="17" viewBox="0 0 24 24"><path fill="none" d="M0 0h24v24H0z"/><g fill-rule="evenodd"><path fill="#669df6" d="M12 2L3.79 5.42v5.63c0 5.06 3.5 9.8 8.21 11c4.71-1.15 8.21-5.89 8.21-10.95V5.42Zm0 3.79a2.63 2.63 0 1 1-1.86.77A2.63 2.63 0 0 1 12 5.79m4.11 11.15A8.64 8.64 0 0 1 12 19.87a8.64 8.64 0 0 1-4.11-2.93v-2.25c0-1.67 2.74-2.52 4.11-2.52s4.11.85 4.11 2.52z"/><path fill="#4285f4" d="M12 2v3.79a2.63 2.63 0 1 1 0 5.26v1.12c1.37 0 4.11.85 4.11 2.52v2.25A8.64 8.64 0 0 1 12 19.87V22c4.71-1.15 8.21-5.89 8.21-10.95V5.42Z"/></g></svg>`,
   radar: `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5"/><path d="M12 12l6-6"/></svg>`,
+  github: `<svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>`,
 };
 
 /* ---------------- 小工具 ---------------- */
@@ -182,7 +183,8 @@ async function renderStatus() {
         <div class="stamp"><span class="live-dot"></span><span id="stamp">连接中…</span></div>
       </div>
       <div id="content"><div class="loading"><span class="spinner"></span>加载中…</div></div>
-      <div class="foot">Cloudflare Workers · D1 · <a href="/login" data-link style="color:var(--muted)">管理</a></div>
+      <div class="foot">Cron-Job | <a href="https://github.com/aniuyaya3/cronjob" target="_blank" rel="noopener noreferrer"
+        class="foot-repo" title="查看源码：github.com/aniuyaya3/cronjob" aria-label="GitHub 仓库">${ICON.github}</a></div>
     </div>`;
 
   await paintStatus();
@@ -260,7 +262,11 @@ function monitorCard(m) {
 
   const beat = beatBar(m.heartbeat);
 
-  const up = m.uptime || {};
+  // 成功率按心跳条上这批检查算（后端算好，和灯的颜色同源）
+  const rate = m.rate ?? null;
+  const rateNote = m.rateTotal
+    ? `成功率：最近 ${m.rateTotal} 次检查中 ${m.rateOk} 次正常`
+    : '成功率：最近 40 次检查，暂无数据';
 
   // 开启「显示目标域名」时，标题本身就是指向目标站的链接（不额外显示域名文本）；
   // 关闭时后端不返回 url，标题保持纯文本，避免泄露。
@@ -272,10 +278,10 @@ function monitorCard(m) {
     <div class="mon-head">
       <span class="pill ${state[0]}"><i></i>${state[1]}</span>
       ${title}
-      <div class="mon-stats" title="成功率按最近 24 小时统计">
-        <span class="k">成功率</span><b>${fmtPct(up.h24)}</b>
+      <div class="mon-stats" title="${esc(rateNote)}">
+        <span class="k">成功率</span><b>${fmtPct(rate)}</b>
         <span class="dot">·</span>
-        <span class="k">响应</span><b>${fmtMs(m.avgMs?.h24 ?? last?.duration)}</b>
+        <span class="k">响应</span><b>${fmtMs(m.rateMs ?? last?.duration)}</b>
       </div>
     </div>
     <div class="beat">${beat}</div>

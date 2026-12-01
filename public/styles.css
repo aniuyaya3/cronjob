@@ -223,6 +223,9 @@ button { font-family: inherit; }
 .empty .big { font-size: 34px; margin-bottom: 10px; opacity: 0.6; }
 
 .foot { text-align: center; color: var(--muted); font-size: 12px; margin-top: 30px; }
+.foot-repo { display: inline-flex; align-items: center; vertical-align: -2px; color: var(--muted); margin-left: 2px; }
+.foot-repo:hover { color: var(--text); }
+.foot-repo svg { display: block; }
 
 /* ---------------- 管理页 ---------------- */
 .admin-head { display: flex; align-items: center; gap: 12px; margin: 24px 0 18px; flex-wrap: wrap; }

@@ -1601,6 +1601,11 @@ app.get('/api/status', async (c) => {
       uptime: s.uptime || { h24: null, d7: null, d30: null },
       avgMs: s.avgMs || { h24: null, d7: null, d30: null },
       total: s.total || { h24: 0, d7: 0, d30: 0 },
+      // 成功率：心跳条上这批检查（最近 40 次）里正常的占比
+      rate: s.rate ?? null,
+      rateOk: s.rateOk || 0,
+      rateTotal: s.rateTotal || 0,
+      rateMs: s.rateMs ?? null,
       heartbeat: s.heartbeat || [],
     };
   });

@@ -30,6 +30,10 @@ export async function loadStats(db, ids, now = Date.now()) {
       uptime: { h24: null, d7: null, d30: null },
       avgMs: { h24: null, d7: null, d30: null },
       total: { h24: 0, d7: 0, d30: 0 },
+      rate: null,
+      rateOk: 0,
+      rateTotal: 0,
+      rateMs: null,
       heartbeat: [],
       lastChecks: [],
     };
@@ -96,8 +100,17 @@ export async function loadStats(db, ids, now = Date.now()) {
   }
 
   for (const id of ids) {
+    // 成功率 = 心跳条上这批（最近 N 次）检查里正常的占比，与灯的颜色完全同源
+    const hb = out[id].heartbeat;
+    const total = hb.length;
+    const ok = hb.reduce((n, p) => n + (p.ok ? 1 : 0), 0);
+    out[id].rate = total ? Math.round((ok / total) * 10000) / 100 : null;
+    out[id].rateOk = ok;
+    out[id].rateTotal = total;
+    const sum = hb.reduce((n, p) => n + (Number(p.duration) || 0), 0);
+    out[id].rateMs = total ? Math.round(sum / total) : null;
     // 展开明细用「最新在前」，最多 30 条
-    out[id].lastChecks = out[id].heartbeat.slice(-30).reverse();
+    out[id].lastChecks = hb.slice(-30).reverse();
   }
 
   return out;

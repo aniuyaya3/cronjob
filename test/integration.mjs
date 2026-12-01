@@ -554,8 +554,11 @@ async function main() {
     const up = r.json.monitors.find((m) => m.id === id1);
     const down = r.json.monitors.find((m) => m.id === id2);
     assert.equal(up.uptime.h24, 100);
+    assert.equal(up.rate, 100);
+    assert.equal(up.rateTotal, 1);
     assert.equal(up.last.ok, true);
     assert.equal(down.uptime.h24, 0);
+    assert.equal(down.rate, 0);
     assert.equal(down.last.ok, false);
     assert.equal(r.json.summary.up, 1);
     assert.equal(r.json.summary.down, 1);
@@ -591,7 +594,30 @@ async function main() {
     const m = st.json.monitors.find((x) => x.id === id);
     assert.equal(m.total.h24, 3);
     assert.equal(m.uptime.h24, 66.67);
+    // 卡片上的成功率 = 心跳条这批检查的成功占比
+    assert.equal(m.rate, 66.67);
+    assert.equal(m.rateOk, 2);
+    assert.equal(m.rateTotal, 3);
+    assert.equal(typeof m.rateMs, 'number');
     assert.equal(m.last.ok, false);
+  });
+
+  await t('成功率只按最近 40 次算（多出的不进入分母）', async () => {
+    const r = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: '满格站', url: `http://127.0.0.1:${TARGET_PORT}/ok`, cron: '*/5 * * * *', trigger: 'cf', alert: false },
+    });
+    const id = r.json.id;
+    const list = await call('/api/monitors');
+    const key = list.json.monitors.find((x) => x.id === id).hitKey;
+    for (let i = 0; i < 41; i++) await call(`/api/hit?id=${id}&k=${key}`, { useCookie: false });
+
+    const st = await call('/api/status', { useCookie: false });
+    const m = st.json.monitors.find((x) => x.id === id);
+    assert.equal(m.total.h24, 41);
+    assert.equal(m.heartbeat.length, 40, '心跳条最多 40 个灯');
+    assert.equal(m.rateTotal, 40, '成功率分母固定为最近 40 次');
+    assert.equal(m.rate, 100);
   });
 
   await t('关键字监控：命中成功 / 未命中失败', async () => {
