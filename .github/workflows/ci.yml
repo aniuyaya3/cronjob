@@ -1,9 +1,20 @@
 name: CI
 
+# 只改文档/许可证时不跑：这些改动不可能弄坏代码，跑了只是多一次绿灯
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
 
 jobs:
   test:
