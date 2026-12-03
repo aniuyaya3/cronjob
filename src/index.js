@@ -12,10 +12,37 @@ import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { buildSchedule, stringifyCron, describeCron, cronMatches, CronError } from './schedule.js';
 import { createClient, buildJobPayload, buildDirectPayload, hasCronApi, CronApiError } from './cronapi.js';
 import { runCheckWithRetry, recordCheck } from './check.js';
-import { loadStats, cleanupChecks } from './stats.js';
+import { loadStats, cleanupChecks, cleanupThrottle } from './stats.js';
 import { readLegacyUrls } from './legacy.js';
 
 const app = new Hono();
+
+// 安全响应头：全站统一加，静态资源和 API 都覆盖
+app.use('*', async (c, next) => {
+  await next();
+  // 静态资源来自 ASSETS.fetch，它的响应头是 immutable 的，直接改会抛错 → 克隆一份再写
+  const headers = new Headers(c.res.headers);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('X-Frame-Options', 'DENY');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=()');
+  headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  headers.set(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "script-src 'self' https://challenges.cloudflare.com",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data:",
+      "connect-src 'self' https://challenges.cloudflare.com",
+      'frame-src https://challenges.cloudflare.com',
+      "base-uri 'none'",
+      "form-action 'self'",
+      "object-src 'none'",
+    ].join('; '),
+  );
+  c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
+});
 
 /* ------------------------------------------------------------------ *
  * 常量
@@ -29,8 +56,14 @@ const IP_LOCK_MS = 5 * 60 * 1000;
 const GLOBAL_FAIL_SOFT_LIMIT = 10;
 const GLOBAL_WINDOW_MS = 10 * 60 * 1000;
 const GLOBAL_MAX_DELAY_MS = 5000;
-// 告警不再按固定冷却判重：只在状态跃迁时推送，发送失败由每分钟的 cron tick 补发
-const ALERT_RETRY_DELAYS_MS = [0, 1500, 4000];
+// 告警：状态跃迁时推一次，失败就留在 alert_pending，由每分钟的 cron tick 补发。
+// 不在请求里 sleep 重试——那会把 /api/hit 拖慢 5 秒，cron-job.org 可能先超时。
+
+// 单次检查（含重试）的总耗时上限：cron-job.org 回调最多等 60 秒，留点余量
+const CHECK_BUDGET_SEC = 50;
+
+// 单个请求里最多对 cron-job.org 发多少个写操作：免费版单请求 50 个子请求上限
+const MAX_REMOTE_OPS = 30;
 const DEFAULT_TZ = 'Asia/Shanghai';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -286,8 +319,15 @@ async function ensureSchema(env) {
       // 告警状态机：state 记当前状态，alert_pending 记还没发出去的告警（fail / recover）
       await ensureColumn(env, 'monitors', 'state', 'state TEXT');
       await ensureColumn(env, 'monitors', 'alert_pending', 'alert_pending TEXT');
-      // 老数据按 id 初始化顺序；新插入的用 MAX+1，不会撞上 0
-      await env.DB.prepare('UPDATE monitors SET sort_order = id WHERE sort_order = 0').run();
+      // 老数据按 id 初始化顺序；新插入的用 MAX+1，不会撞上 0。
+      // 只跑一次：全表写不该在每次 isolate 冷启动时重复，白烧 D1 写入额度。
+      const done = await env.DB.prepare("SELECT value FROM config WHERE key = 'sort_init'").first();
+      if (!done) {
+        await env.DB.batch([
+          env.DB.prepare('UPDATE monitors SET sort_order = id WHERE sort_order = 0'),
+          env.DB.prepare("INSERT INTO config (key, value) VALUES ('sort_init', '1') ON CONFLICT(key) DO NOTHING"),
+        ]);
+      }
       return true;
     })().catch((e) => {
       schemaReady = null;
@@ -505,6 +545,7 @@ function rowToMonitor(row, hitKey) {
     retryInterval: row.retry_interval ?? 3,
     enabled: Boolean(row.enabled),
     alert: Boolean(row.alert),
+    state: row.state || null,
     trigger: row.trigger_mode === 'cf' ? 'cf' : row.trigger_mode === 'external' ? 'external' : 'cronjob',
     imported: Boolean(row.imported),
     jobId: row.job_id ?? null,
@@ -550,7 +591,8 @@ app.get('/api/monitors', requireAuth, async (c) => {
 });
 
 app.get('/api/monitors/:id/checks', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
+  const id = parseId(c.req.param('id'));
+  if (!id) return c.json({ error: '监控项不存在' }, 404);
   const limit = Math.min(200, Math.max(1, Number(c.req.query('limit')) || 50));
   const { results } = await c.env.DB.prepare(
     'SELECT ts, ok, status, duration, error, source FROM checks WHERE monitor_id = ? ORDER BY ts DESC LIMIT ?',
@@ -569,9 +611,11 @@ function validateInput(body) {
   const url = String(body?.url || '').trim();
   const cron = String(body?.cron || '').trim();
   const trigger = body?.trigger === 'cf' ? 'cf' : body?.trigger === 'external' ? 'external' : 'cronjob';
+  const method = String(body?.method || 'GET').trim().toUpperCase() || 'GET';
 
   if (!name) return { error: '名称不能为空' };
   if (name.length > 100) return { error: '名称太长（最多 100 字）' };
+  if (!['GET', 'HEAD', 'POST'].includes(method)) return { error: '请求方法只支持 GET / HEAD / POST' };
 
   let parsed;
   try {
@@ -589,21 +633,59 @@ function validateInput(body) {
     throw e;
   }
 
+  const timeout = Math.min(60, Math.max(5, Number(body?.timeout) || 15));
+  const retryCount = Math.max(0, Math.min(5, Math.floor(Number(body?.retryCount) || 0)));
+  const retryInterval = Math.max(1, Math.min(30, Math.floor(Number(body?.retryInterval) || 3)));
+
+  // 单次回调必须能在 CHECK_BUDGET_SEC 内结束，否则 cron-job.org 先超时、下一轮又触发，检查会重叠
+  const worst = timeout * (retryCount + 1) + retryInterval * retryCount;
+  if (worst > CHECK_BUDGET_SEC) {
+    return {
+      error: `超时 ${timeout}s × ${retryCount + 1} 次 + 间隔共约 ${worst}s，超过单次检查上限 ${CHECK_BUDGET_SEC}s：请调小超时或重试次数`,
+    };
+  }
+
+  const expectStatus = String(body?.expectStatus || '2xx').trim() || '2xx';
+  if (!isValidExpectStatus(expectStatus)) {
+    return { error: '期望状态码格式不对：支持 2xx / 200 / 200-299，多个用逗号分隔' };
+  }
+
   return {
     name,
     url,
+    method,
     cron: built.cron,
     timezone: body?.timezone || DEFAULT_TZ,
     scheduleJson: JSON.stringify(built.schedule),
-    timeout: Math.min(60, Math.max(5, Number(body?.timeout) || 15)),
-    expectStatus: String(body?.expectStatus || '2xx').trim() || '2xx',
+    timeout,
+    expectStatus,
     keyword: String(body?.keyword || '').trim() || null,
-    retryCount: Math.max(0, Math.min(5, Math.floor(Number(body?.retryCount) || 0))),
-    retryInterval: Math.max(1, Math.min(30, Math.floor(Number(body?.retryInterval) || 3))),
+    retryCount,
+    retryInterval,
     enabled: body?.enabled === false ? 0 : 1,
     alert: body?.alert === false ? 0 : 1,
     trigger,
   };
+}
+
+/** 期望状态码：2xx / 200 / 200-299，逗号分隔的任意组合；* 和 any 表示不校验 */
+function isValidExpectStatus(rule) {
+  const r = String(rule || '').trim().toLowerCase();
+  if (!r || r === '*' || r === 'any') return true;
+  return r.split(',').every((raw) => {
+    const t = raw.trim();
+    if (!t) return false;
+    if (/^\d{3}$/.test(t)) return true;
+    if (/^\dxx$/.test(t)) return true;
+    const m = t.match(/^(\d{3})-(\d{3})$/);
+    return Boolean(m) && Number(m[1]) <= Number(m[2]);
+  });
+}
+
+/** 路由里的 :id 必须是正整数；Number('abc') 是 NaN，直接 bind 会让 D1 抛错变 500 */
+function parseId(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : null;
 }
 
 /** 插一行监控项，返回新 id */
@@ -619,7 +701,7 @@ async function insertMonitorRow(env, v) {
     .bind(
       v.name,
       v.url,
-      'GET',
+      v.method || 'GET',
       v.cron,
       v.timezone,
       v.scheduleJson,
@@ -678,7 +760,8 @@ app.post('/api/monitors', requireAuth, async (c) => {
 });
 
 app.put('/api/monitors/:id', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
+  const id = parseId(c.req.param('id'));
+  if (!id) return c.json({ error: '监控项不存在' }, 404);
   const body = await c.req.json().catch(() => ({}));
   const v = validateInput(body);
   if (v.error) return c.json({ error: v.error }, 400);
@@ -690,8 +773,8 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
     `UPDATE monitors
         SET name = ?1, url = ?2, cron = ?3, timezone = ?4, schedule_json = ?5,
             timeout = ?6, expect_status = ?7, keyword = ?8, enabled = ?9, alert = ?10, trigger_mode = ?11,
-            retry_count = ?12, retry_interval = ?13
-      WHERE id = ?14`,
+            retry_count = ?12, retry_interval = ?13, method = ?14
+      WHERE id = ?15`,
   )
     .bind(
       v.name,
@@ -707,6 +790,7 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
       v.trigger,
       v.retryCount,
       v.retryInterval,
+      v.method || 'GET',
       id,
     )
     .run();
@@ -775,7 +859,8 @@ app.put('/api/monitors/:id', requireAuth, async (c) => {
 });
 
 app.post('/api/monitors/:id/toggle', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
+  const id = parseId(c.req.param('id'));
+  if (!id) return c.json({ error: '监控项不存在' }, 404);
   const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
   if (!row) return c.json({ error: '监控项不存在' }, 404);
 
@@ -794,7 +879,8 @@ app.post('/api/monitors/:id/toggle', requireAuth, async (c) => {
 });
 
 app.delete('/api/monitors/:id', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
+  const id = parseId(c.req.param('id'));
+  if (!id) return c.json({ error: '监控项不存在' }, 404);
   const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
   if (!row) return c.json({ error: '监控项不存在' }, 404);
 
@@ -861,17 +947,30 @@ app.post('/api/monitors/batch-delete', requireAuth, async (c) => {
 
   const warnings = [];
   const notes = [];
+  let remoteOps = 0;
+  let skipped = 0;
   for (const row of rows) {
     // 直连（纳管）的远端任务是用户自己的，只解除纳管
     if (row.job_id && (row.trigger_mode || TRIGGER_CRONJOB) === TRIGGER_EXTERNAL) {
       notes.push(`#${row.id} 已解除纳管，远端任务 #${row.job_id} 保留`);
     } else if (row.job_id) {
+      // 免费版单请求最多 50 个子请求：超出的远端任务留到下次，本地照删，不留半截
+      if (remoteOps >= MAX_REMOTE_OPS) {
+        skipped += 1;
+        continue;
+      }
+      remoteOps += 1;
       try {
         await createClient(c.env).deleteJob(row.job_id);
       } catch (e) {
         if (e.status !== 404) warnings.push(`#${row.id} 本地已删，但远端删不掉：${e.message}`);
       }
     }
+  }
+  if (skipped) {
+    warnings.push(
+      `本地已删除 ${rows.length} 个，但远端还有 ${skipped} 个任务没删（单次最多 ${MAX_REMOTE_OPS} 个）：到「同步 cron-job.org」里清理孤儿任务`,
+    );
   }
 
   await c.env.DB.batch([
@@ -883,14 +982,17 @@ app.post('/api/monitors/batch-delete', requireAuth, async (c) => {
 });
 
 app.post('/api/monitors/:id/test', requireAuth, async (c) => {
-  const id = Number(c.req.param('id'));
+  const id = parseId(c.req.param('id'));
+  if (!id) return c.json({ error: '监控项不存在' }, 404);
   const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
   if (!row) return c.json({ error: '监控项不存在' }, 404);
 
   const monitor = checkInputFromRow(row);
   const result = await runCheckWithRetry(monitor);
-  await recordCheck(c.env, monitor, result, 'manual');
-  return c.json({ success: true, result });
+  // 手动测试也走状态机：站点挂了会真的推一条告警，
+  // 不会出现「测出来是红的，但没人收到通知」这种错觉。
+  await handleResult(c.env, row, result, 'manual');
+  return c.json({ success: true, result, state: result.ok ? 'ok' : 'fail' });
 });
 
 /* ------------------------------------------------------------------ *
@@ -1222,8 +1324,11 @@ app.post('/api/cron/rebuild-all', requireAuth, async (c) => {
   const client = createClient(c.env);
   const rebuilt = [];
   const failed = [];
+  const rows = results || [];
+  // 免费版单请求 50 个子请求：超出部分下次再点，别让整批 502 变成「换了一半 key」
+  const batch = rows.slice(0, MAX_REMOTE_OPS);
 
-  for (const row of results || []) {
+  for (const row of batch) {
     try {
       const monitor = {
         id: row.id,
@@ -1244,9 +1349,10 @@ app.post('/api/cron/rebuild-all', requireAuth, async (c) => {
 
   return c.json({
     success: failed.length === 0,
-    total: (results || []).length,
+    total: rows.length,
     rebuilt: rebuilt.length,
     failed,
+    remaining: rows.length - batch.length,
     nextSecretInUse: Boolean(nextSecret(c.env)),
   });
 });
@@ -1357,24 +1463,21 @@ function alertText(m, kind) {
  * 失败就留在库里，由下一分钟 cron tick 补发——补发延迟与这个监控自己的检查间隔无关，
  * 1 分钟和 1 小时的任务都是最多等一分钟。
  */
-async function flushAlert(env, m, attempts = 1) {
+async function flushAlert(env, m) {
   const kind = m.alert_pending === 'recover' ? 'recover' : 'fail';
-  for (let i = 0; i < attempts; i++) {
-    const wait = ALERT_RETRY_DELAYS_MS[i] ?? ALERT_RETRY_DELAYS_MS[ALERT_RETRY_DELAYS_MS.length - 1];
-    if (wait) await sleep(wait);
-    const r = await sendTelegram(env, alertText(m, kind));
-    if (r.sent) {
-      await env.DB.prepare('UPDATE monitors SET alert_pending = NULL, last_alert = ? WHERE id = ?')
-        .bind(Date.now(), m.id)
-        .run();
-      return true;
-    }
-    // 全局推送是关着的：这条直接作废，别在库里留成陈年旧账，等用户开了又冒出来
-    if (r.reason === 'disabled') {
-      await env.DB.prepare('UPDATE monitors SET alert_pending = NULL WHERE id = ?').bind(m.id).run();
-      return true;
-    }
+  const r = await sendTelegram(env, alertText(m, kind));
+  if (r.sent) {
+    await env.DB.prepare('UPDATE monitors SET alert_pending = NULL, last_alert = ? WHERE id = ?')
+      .bind(Date.now(), m.id)
+      .run();
+    return true;
   }
+  // 全局推送是关着的：这条直接作废，别在库里留成陈年旧账，等用户开了又冒出来
+  if (r.reason === 'disabled') {
+    await env.DB.prepare('UPDATE monitors SET alert_pending = NULL WHERE id = ?').bind(m.id).run();
+    return true;
+  }
+  // 其它失败：留在队列里，下一分钟的 tick 会补发。不在请求里 sleep 重试。
   return false;
 }
 
@@ -1402,22 +1505,31 @@ async function handleResult(env, row, result, source) {
   try {
     const prev = stateOf(row);
     const next = result.ok ? 'ok' : 'fail';
+    const ts = result.checkedAt || Date.now();
 
-    // 状态没变就什么都不发：同一轮故障只推一条，与检查间隔无关
-    if (next === prev) return;
-
-    if (!row.alert) {
-      await env.DB.prepare('UPDATE monitors SET state = ? WHERE id = ?').bind(next, row.id).run();
+    // 状态没变：只补 state 列（老数据为 NULL），不动 alert_pending ——
+    // 上一轮没发出去的告警还得留在队列里，不能被这次「状态没变」清掉。
+    if (next === prev) {
+      await env.DB.prepare('UPDATE monitors SET state = ?1 WHERE id = ?2 AND last_ts = ?3 AND state IS NOT ?1')
+        .bind(next, row.id, ts)
+        .run();
       return;
     }
 
-    await env.DB.prepare('UPDATE monitors SET state = ?, alert_pending = ? WHERE id = ?')
-      .bind(next, next === 'fail' ? 'fail' : 'recover', row.id)
-      .run();
+    const pending = row.alert ? (next === 'fail' ? 'fail' : 'recover') : null;
 
-    // 当次就发，别等下一分钟；三次都失败才留给 cron tick 兜底
+    // 只有「当前最新结果」的写入者才能改状态：并发检查时晚到的旧结果不会重复推送
+    const upd = await env.DB.prepare(
+      'UPDATE monitors SET state = ?1, alert_pending = ?2 WHERE id = ?3 AND last_ts = ?4',
+    )
+      .bind(next, pending, row.id, ts)
+      .run();
+    if (!upd.meta?.changes) return;
+    if (!pending) return;
+
+    // 当次就发一次；失败留给下一分钟的 tick 补发
     const fresh = await env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(row.id).first();
-    if (fresh) await flushAlert(env, fresh, ALERT_RETRY_DELAYS_MS.length);
+    if (fresh) await flushAlert(env, fresh);
   } catch (e) {
     console.error('alert failed', e?.message);
   }
@@ -1535,7 +1647,7 @@ app.get('/api/hit', async (c) => {
 
   if (!Number.isFinite(id) || id <= 0) {
     console.warn('hit: 非法 id', c.req.query('id'));
-    return c.json({ ok: false, error: 'bad id' });
+    return c.json({ ok: false });
   }
 
   let matched = false;
@@ -1543,15 +1655,18 @@ app.get('/api/hit', async (c) => {
     matched = await hitKeyMatches(c.env, id, key);
   } catch (e) {
     console.error('hit: 验签异常', e?.message);
-    return c.json({ ok: false, error: 'server misconfigured' });
+    return c.json({ ok: false });
   }
   if (!matched) {
     console.warn('hit: 验签失败', id);
-    return c.json({ ok: false, error: 'forbidden' });
+    return c.json({ ok: false });
   }
 
   const row = await c.env.DB.prepare('SELECT * FROM monitors WHERE id = ?').bind(id).first();
-  if (!row) return c.json({ ok: false, error: 'not found' });
+  if (!row) {
+    console.warn('hit: 监控项不存在', id);
+    return c.json({ ok: false });
+  }
   if (!row.enabled) return c.json({ ok: true, skipped: 'disabled' });
 
   const monitor = checkInputFromRow(row);
@@ -1614,11 +1729,48 @@ app.get('/api/status', async (c) => {
   const down = monitors.filter((m) => m.enabled && m.last && m.last.ok === false).length;
   const paused = monitors.filter((m) => !m.enabled).length;
 
-  return c.json({
-    monitors,
-    summary: { up, down, paused, total: monitors.length },
-    showUrl,
-    now: Date.now(),
+  return c.json(
+    {
+      monitors,
+      summary: { up, down, paused, total: monitors.length },
+      showUrl,
+      now: Date.now(),
+    },
+    200,
+    { 'Cache-Control': 'public, max-age=5' },
+  );
+});
+
+/**
+ * 导出配置：给「换实例 / 重建 / 备份」用。
+ * 只导出监控项和非敏感设置，Bot Token、密钥一律不出现在这里。
+ */
+app.get('/api/export', requireAuth, async (c) => {
+  const { results } = await c.env.DB.prepare('SELECT * FROM monitors ORDER BY sort_order, id').all();
+  const monitors = (results || []).map((r) => ({
+    name: r.name,
+    url: r.url,
+    method: r.method || 'GET',
+    cron: r.cron,
+    timezone: r.timezone,
+    timeout: r.timeout,
+    expectStatus: r.expect_status,
+    keyword: r.keyword,
+    retryCount: r.retry_count ?? 0,
+    retryInterval: r.retry_interval ?? 3,
+    enabled: Boolean(r.enabled),
+    alert: Boolean(r.alert),
+    trigger: r.trigger_mode || TRIGGER_CRONJOB,
+  }));
+
+  const settings = {
+    showUrl: (await cfgGet(c.env, 'status_show_url', '1')) === '1',
+    tgChatId: (await cfgGet(c.env, 'tg_chat_id', '')) || '',
+    tgPushEnabled: asBool(await cfgGet(c.env, 'tg_push_enabled', true), true),
+  };
+
+  return c.json({ version: 1, exportedAt: Date.now(), settings, monitors }, 200, {
+    'Content-Disposition': 'attachment; filename="cron-job-export.json"',
   });
 });
 
@@ -1677,9 +1829,18 @@ export default {
       ctx.waitUntil(markMissingJobs(env).catch((e) => console.error('auto sync failed', e?.message)));
     }
 
-    // 每天 04:00：清理 90 天前的检查记录
+    // 每天 04:00：清理 90 天前的检查记录 + 过期的登录限流记录
     if (cronMatches(CLEANUP_CRON, at, DEFAULT_TZ)) {
-      ctx.waitUntil(cleanupChecks(env.DB).catch((e) => console.error('cleanup failed', e?.message)));
+      ctx.waitUntil(
+        cleanupChecks(env.DB)
+          .then((r) => console.log(`cleanup: 删掉 ${r.deleted} 条检查记录（${r.rounds} 轮）`))
+          .catch((e) => console.error('cleanup failed', e?.message)),
+      );
+      ctx.waitUntil(
+        cleanupThrottle(env.DB)
+          .then((n) => n && console.log(`cleanup: 删掉 ${n} 条过期限流记录`))
+          .catch((e) => console.error('throttle cleanup failed', e?.message)),
+      );
     }
   },
 };

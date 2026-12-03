@@ -236,11 +236,13 @@ export function cronMatches(expr, date = new Date(), timezone = 'Asia/Shanghai')
   if (wday === undefined) return false;
 
   const hit = (arr, v) => !Array.isArray(arr) || arr.length === 0 || arr[0] === -1 || arr.includes(v);
-  return (
-    hit(schedule.minutes, minute) &&
-    hit(schedule.hours, hour) &&
-    hit(schedule.mdays, mday) &&
-    hit(schedule.months, month) &&
-    hit(schedule.wdays, wday)
-  );
+  const isAll = (arr) => !Array.isArray(arr) || arr.length === 0 || arr[0] === -1;
+
+  // 经典 cron（Vixie）语义：日 和 周 同时被限定时取「或」，否则取「与」。
+  // 例：0 0 1 * 1 = 每月 1 号 或 每周一，而不是两者都要满足。
+  const domOk = hit(schedule.mdays, mday);
+  const dowOk = hit(schedule.wdays, wday);
+  const dayOk = !isAll(schedule.mdays) && !isAll(schedule.wdays) ? domOk || dowOk : domOk && dowOk;
+
+  return hit(schedule.minutes, minute) && hit(schedule.hours, hour) && dayOk && hit(schedule.months, month);
 }

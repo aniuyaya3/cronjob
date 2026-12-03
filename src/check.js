@@ -138,16 +138,22 @@ export async function runCheckWithRetry(monitor) {
   return result;
 }
 
-/** 写入一条检查记录，并更新 monitor 的冗余字段 */
+/**
+ * 写入一条检查记录，并更新 monitor 的冗余字段。
+ *
+ * UPDATE 带 `last_ts <= ?1`：两条检查并发时（定时任务和手动测试撞上），
+ * 后结束但开始更早的那条不会把更新的结果盖回去，状态跃迁也只会被最新的那条认领。
+ */
 export async function recordCheck(env, monitor, result, source = 'cron-job.org') {
   const now = Date.now();
+  const ts = result.checkedAt || now;
   await env.DB.batch([
     env.DB.prepare(
       'INSERT INTO checks (monitor_id, ts, ok, status, duration, error, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)',
-    ).bind(monitor.id, result.checkedAt || now, result.ok ? 1 : 0, result.status, result.duration, result.error, source),
+    ).bind(monitor.id, ts, result.ok ? 1 : 0, result.status, result.duration, result.error, source),
     env.DB.prepare(
-      'UPDATE monitors SET last_ts = ?1, last_ok = ?2, last_status = ?3, last_duration = ?4, last_error = ?5 WHERE id = ?6',
-    ).bind(result.checkedAt || now, result.ok ? 1 : 0, result.status, result.duration, result.error, monitor.id),
+      'UPDATE monitors SET last_ts = ?1, last_ok = ?2, last_status = ?3, last_duration = ?4, last_error = ?5\n        WHERE id = ?6 AND last_ts <= ?1',
+    ).bind(ts, result.ok ? 1 : 0, result.status, result.duration, result.error, monitor.id),
   ]);
   return result;
 }

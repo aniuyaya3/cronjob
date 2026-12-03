@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      - name: 语法检查
+        run: npm run build
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 端到端测试（真 workerd + 本地 D1 + 假上游）
+        run: npm run test:e2e
+        env:
+          CI: 'true'
+          NO_COLOR: '1'
+          WRANGLER_SEND_METRICS: 'false'

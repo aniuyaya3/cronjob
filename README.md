@@ -63,10 +63,10 @@
 
 ### 监控
 
-- HTTP / HTTPS 可用性检查，支持自定义请求方法
+- HTTP / HTTPS 可用性检查，请求方法可选 `GET` / `HEAD` / `POST`（HEAD 只取响应头，适合省流量的健康检查）
 - 期望状态码：`2xx` / `200` / `200-299` / `2xx,3xx`
-- 内容关键字校验、超时设置（默认 15 秒）
-- **失败重试**：0–5 次、间隔 1–30 秒，避免一次网络抖动就记故障（最终耗时和尝试次数都会记录）
+- 内容关键字校验、超时设置（5–60 秒，默认 15）
+- **失败重试**：0–5 次、间隔 1–30 秒，避免一次网络抖动就记故障（最终耗时和尝试次数都会记录）；超时 × 尝试次数不能超过 50 秒，保存时就会拒绝
 - 每个监控独立 cron 表达式和时区（默认 `Asia/Shanghai`）
 
 ### 调度：三种模式，逐项可选
@@ -84,7 +84,7 @@
 ### 告警
 
 - **只在状态跃迁时推送**：正常 → 失败推一条，失败 → 恢复再推一条，持续故障期间不重复轰炸
-- **送达有兜底**：发送当次失败会立刻重试（0 / 1.5 / 4 秒），仍失败就留在队列里，由每分钟的定时任务补发，最多晚 1 分钟
+- **送达有兜底**：发送失败不会拖住这次检查（不在请求里 sleep 重试），告警留在队列里，由每分钟的定时任务补发，最多晚 1 分钟；只有真发出去才记「已通知」
 - 可全局关闭推送；单个监控的 `alert` 关掉后，故障和恢复都不推
 - 告警延迟下限就是检查间隔 —— 5 分钟一次就是最坏 5 分钟发现，这是监控本身的性质，跟推送逻辑无关
 
@@ -274,6 +274,7 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 | `GET` | `/api/settings` | 读取站点设置（需登录） |
 | `POST` | `/api/settings` | 保存设置：`showUrl` / `tgChatId` / `tgBotToken` / `tgPushEnabled` / `clearToken` |
 | `POST` | `/api/settings/test-telegram` | 发一条测试消息，验证 Bot Token 和 Chat ID |
+| `GET` | `/api/export` | 导出监控项和非敏感设置（不含 Bot Token / 任何密钥），用于备份或换实例 |
 | `POST` | `/api/cron/sync` | 双向核对：标记远端已删除的任务、列出孤儿和外部任务 |
 | `GET` | `/api/cron/info` | 运行信息（cron-job.org 配置、API 地址，需登录） |
 | `POST` | `/api/cron/import` | 纳管远端外部任务；`takeover:true` 才改成经 `/api/hit`，默认不动远端 |
@@ -283,7 +284,7 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 | `POST` | `/api/cron/rebuild-all` | 轮换 `SESSION_SECRET` 后，把所有 `/api/hit` 任务的 `k` 换成新密钥 |
 | `GET` | `/api/health` | 存活探针 |
 
-`/api/hit` 永远返回 200 —— 抓取失败、id 不存在、`k` 验签不过都是 200 + `ok:false` + `error`，只在 Worker 日志里留 warn。cron-job.org 连续失败会自动停用 job，告警交给本站更可控。
+`/api/hit` 永远返回 200 —— 抓取失败、id 不存在、`k` 验签不过都是 200 + `ok:false`，具体原因只写进 Worker 日志（不回给调用方，也不回 4xx）。cron-job.org 连续失败会自动停用 job，告警交给本站更可控。
 
 ---
 
@@ -323,6 +324,7 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 - 登录页不预填用户名，也不把 `ADMIN_USERNAME` 写死成 `admin`
 - 想再加一层兜底，可以在 CF 控制台给 `/api/login` 配一条 [Rate Limiting 规则](https://developers.cloudflare.com/waf/rate-limiting-rules/)（免费版可用，例如同一 IP 每分钟 20 次）；这一层在 Worker 之外，不消耗 D1 写入
 - 目标站 URL 不出现在 cron-job.org 的任务里
+- 全站统一加安全响应头：CSP（`script-src 'self'`，没有内联脚本）、HSTS、`X-Frame-Options: DENY`、`nosniff`、Permissions-Policy；`[assets] run_worker_first = true` 保证静态页也不会绕过这层
 - Telegram Bot Token 存在 D1 的 `config` 表，`GET /api/settings` 只返回 `1234…abcd` 这样的掩码，明文不出服务端
 
 ---
@@ -345,8 +347,8 @@ curl 'http://127.0.0.1:8787/api/hit?id=1&k=<签名>'
 ## 测试
 
 ```bash
-npm test          # 42 项：cron 解析/回写/描述、请求体、状态码匹配、重试与统计
-npm run test:e2e  # 83 项：真 workerd + 真 D1 + 假 cron-job.org / Telegram / Turnstile + 假靶站
+npm test          # 43 项：cron 解析/回写/描述、请求体、状态码匹配、重试与统计
+npm run test:e2e  # 91 项：真 workerd + 真 D1 + 假 cron-job.org / Telegram / Turnstile + 假靶站
 ```
 
 ---

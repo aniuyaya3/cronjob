@@ -13,6 +13,8 @@ keep_vars = true
 [assets]
 directory = "./public"
 binding = "ASSETS"
+# 所有请求先进 Worker：否则静态资源会被资源层直接返回，安全响应头（CSP/HSTS）就漏了
+run_worker_first = true
 
 # D1 数据库：npx wrangler d1 create cron → 把 database_id 填这里
 [[d1_databases]]

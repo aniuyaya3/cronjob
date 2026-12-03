@@ -514,7 +514,7 @@ function adminRow(m) {
     <div class="row-actions">
       ${missing ? `<button class="btn sm" data-action="rebuild" data-id="${m.id}">重建任务</button>` : ''}
       ${toDirect}
-      <button class="btn sm" data-action="test" data-id="${m.id}">测试</button>
+      <button class="btn sm" data-action="test" data-id="${m.id}" title="立即检查一次；结果异常会触发告警">测试</button>
       <button class="btn sm" data-action="edit" data-id="${m.id}">编辑</button>
       <button class="btn sm" data-action="toggle" data-id="${m.id}">${m.enabled ? '暂停' : '启用'}</button>
       <button class="btn sm danger" data-action="delete" data-id="${m.id}">删除</button>
@@ -678,6 +678,7 @@ function monitorForm(m) {
   const v = m || {
     name: '',
     url: '',
+    method: 'GET',
     trigger: 'cronjob',
     cron: '*/5 * * * *',
     timezone: 'Asia/Shanghai',
@@ -735,12 +736,22 @@ function monitorForm(m) {
           <div class="hint" id="cronHint">${esc(cronText(v.cron))}</div>
         </div>
 
+        <div class="field">
+          <label>时区</label>
+          <select name="timezone">
+            ${TIMEZONES.map((t) => `<option ${t === v.timezone ? 'selected' : ''}>${t}</option>`).join('')}
+          </select>
+        </div>
+
         <div class="grid2">
           <div class="field">
-            <label>时区</label>
-            <select name="timezone">
-              ${TIMEZONES.map((t) => `<option ${t === v.timezone ? 'selected' : ''}>${t}</option>`).join('')}
+            <label>请求方法</label>
+            <select name="method">
+              ${['GET', 'HEAD', 'POST']
+                .map((x) => `<option value="${x}" ${(v.method || 'GET') === x ? 'selected' : ''}>${x}</option>`)
+                .join('')}
             </select>
+            <div class="hint">HEAD 只取响应头，适合省流量的健康检查</div>
           </div>
           <div class="field">
             <label>超时（秒）</label>
@@ -815,6 +826,7 @@ function monitorForm(m) {
     const body = {
       name: form.querySelector('[name=name]').value.trim(),
       url: form.querySelector('[name=url]').value.trim(),
+      method: form.querySelector('[name=method]').value,
       trigger: form.querySelector('[name=trigger]:checked').value,
       cron: form.querySelector('[name=cron]').value.trim(),
       timezone: form.querySelector('[name=timezone]').value,
@@ -900,6 +912,8 @@ async function openSettings() {
         <div>CF 定时：Worker 每分钟 tick，按各监控的 cron 命中执行</div>
         <div>清理策略：每天 04:00 删除 90 天前的检查记录</div>
         <div>自动同步：每天 03:00 核对 cron-job.org 上的任务是否还存在</div>
+        <div style="margin-top:4px"><a class="btn sm ghost" href="/api/export" download="cron-job-export.json">导出配置 JSON</a>
+          <span class="hint" style="margin-left:6px">不含 Bot Token 和任何密钥</span></div>
       </div>
     </div>
     <div class="modal-foot"><button class="btn primary" data-act="ok">完成</button></div>`);
@@ -975,7 +989,9 @@ async function openSettings() {
       btn.textContent = '重建中…';
       try {
         const r = await api('/api/cron/rebuild-all', { method: 'POST' });
+        const left = r.remaining || 0;
         if (r.failed?.length) toast(`${r.rebuilt} 个已换新 key，${r.failed.length} 个失败`, 'bad');
+        else if (left) toast(`${r.rebuilt} 个已换新 key，还有 ${left} 个：再点一次继续`, 'warn');
         else toast(`${r.rebuilt} 个远端任务已换用新 key`);
       } catch (err) {
         toast(err.message, 'bad');

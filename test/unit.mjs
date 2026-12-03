@@ -301,6 +301,18 @@ t('星期字段按目标时区计算', () => {
   assert.equal(cronMatches('0 9 * * 2', new Date('2026-11-30T01:00:00Z'), 'Asia/Shanghai'), false);
 });
 
+t('日和周同时限定时取「或」（Vixie cron 语义）', () => {
+  // 0 0 1 * 1 = 每月 1 号 或 每周一
+  // 2026-01-01 是周四，但它是 1 号 → 命中
+  assert.equal(cronMatches('0 0 1 * 1', new Date('2026-01-01T00:00:00Z'), 'UTC'), true);
+  // 2026-01-05 是周一，不是 1 号 → 也命中
+  assert.equal(cronMatches('0 0 1 * 1', new Date('2026-01-05T00:00:00Z'), 'UTC'), true);
+  // 2026-01-06 周二，既不是 1 号也不是周一 → 不命中
+  assert.equal(cronMatches('0 0 1 * 1', new Date('2026-01-06T00:00:00Z'), 'UTC'), false);
+  // 只有日被限定：仍是「与」，2 号不命中
+  assert.equal(cronMatches('0 0 1 * *', new Date('2026-01-02T00:00:00Z'), 'UTC'), false);
+});
+
 t('非法表达式返回 false 而不抛错', () => {
   assert.equal(cronMatches('bad cron', new Date(), 'Asia/Shanghai'), false);
   assert.equal(cronMatches('99 * * * *', new Date(), 'Asia/Shanghai'), false);

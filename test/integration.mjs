@@ -208,6 +208,14 @@ const targetServer = http.createServer((req, res) => {
     res.writeHead(targetMode.fail ? 500 : 200, { 'Content-Type': 'text/plain' });
     return res.end(targetMode.fail ? 'down' : 'up');
   }
+  if (url.pathname === '/method-only-post') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'text/plain' });
+      return res.end('need post');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    return res.end('posted');
+  }
   if (url.pathname === '/fail') {
     res.writeHead(500, { 'Content-Type': 'text/plain' });
     return res.end('boom');
@@ -511,14 +519,14 @@ async function main() {
     const r = await call(`/api/hit?id=${id1}&k=wrong-key-value`, { useCookie: false });
     assert.equal(r.status, 200);
     assert.equal(r.json.ok, false);
-    assert.equal(r.json.error, 'forbidden');
+    assert.equal(r.json.error, undefined, '错误细节只进日志，不回给调用方');
   });
 
   await t('不存在的 id 也不会返回 4xx', async () => {
     const r = await call('/api/hit?id=9999&k=whatever', { useCookie: false });
     assert.equal(r.status, 200);
     assert.equal(r.json.ok, false);
-    assert.equal(r.json.error, 'forbidden');
+    assert.equal(r.json.error, undefined, '错误细节只进日志，不回给调用方');
   });
 
   await t('正确 key → 抓到 200 并返回 ok', async () => {
@@ -1139,14 +1147,14 @@ async function main() {
     assert.equal(created.status, 200, created.text);
     const id = created.json.id;
 
-    // 当次三次重试全部失败（0 / 1.5s / 4s 各一次）
-    await fetch(`${TG_BASE}/__fail?n=3`);
+    // 当次发送失败：不再在请求里 sleep 重试，直接留给下一个 tick 补发
+    await fetch(`${TG_BASE}/__fail?n=1`);
     await scheduledTick();
     await waitFor(async () => {
       const list = (await call('/api/monitors')).json.monitors;
       return list.find((m) => m.id === id)?.last;
     });
-    await sleep(6000);
+    await sleep(1000);
     assert.equal((await tgMessages()).length, 0, '发送失败时不该被记成已发');
 
     // 下一分钟 tick 补发
@@ -1465,7 +1473,7 @@ async function main() {
     const r = await call(`/api/hit?id=${b6Id}&k=totally-wrong-key`, { useCookie: false });
     assert.equal(r.status, 200);
     assert.equal(r.json.ok, false);
-    assert.equal(r.json.error, 'forbidden');
+    assert.equal(r.json.error, undefined, '错误细节只进日志，不回给调用方');
   });
 
   await t('B6 一键重建把远端 job 换成新 key', async () => {
@@ -1504,7 +1512,7 @@ async function main() {
     const r = await call(`/api/hit?id=${b6Id}&k=${hitKey('s'.repeat(48), b6Id)}`, { useCookie: false });
     assert.equal(r.status, 200);
     assert.equal(r.json.ok, false, '旧 key 不该再被接受');
-    assert.equal(r.json.error, 'forbidden');
+    assert.equal(r.json.error, undefined, '错误细节只进日志，不回给调用方');
   });
 
   await t('设置页回到「正常」状态', async () => {
@@ -1524,6 +1532,95 @@ async function main() {
    * ================================================================== */
 
   console.log('\n阶段四：SESSION_SECRET 缺失（B4）');
+
+  console.log('\n审计修复回归');
+
+  await t('HTML 页面也带安全响应头（静态资源头不可变也不能炸）', async () => {
+    for (const p of ['/', '/login', '/admin']) {
+      const r = await call(p, { useCookie: false });
+      assert.equal(r.status, 200, `${p} → ${r.status}`);
+      assert.equal(r.headers.get('x-frame-options'), 'DENY', p);
+      assert.match(r.headers.get('content-security-policy') || '', /script-src 'self'/, p);
+    }
+  });
+
+  await t('非法 id 返回 404 而不是 500', async () => {
+    const cases = [
+      ['POST', '/api/monitors/abc/toggle'],
+      ['GET', '/api/monitors/abc/checks'],
+      ['DELETE', '/api/monitors/abc'],
+      ['POST', '/api/monitors/abc/test'],
+      ['PUT', '/api/monitors/abc'],
+    ];
+    for (const [method, path] of cases) {
+      const r = await call(path, { method, body: method === 'PUT' ? {} : undefined });
+      assert.equal(r.status, 404, `${method} ${path} → ${r.status} ${r.text}`);
+    }
+  });
+
+  await t('请求方法按配置生效：POST 命中、改成 GET 后 405', async () => {
+    const target = `http://127.0.0.1:${TARGET_PORT}/method-only-post`;
+    const base = { name: '方法站', url: target, cron: '*/5 * * * *', trigger: 'cf', alert: false };
+    const mk = await call('/api/monitors', { method: 'POST', body: { ...base, method: 'POST' } });
+    assert.equal(mk.status, 200, mk.text);
+    const id = mk.json.id;
+
+    const list = await call('/api/monitors');
+    const key = list.json.monitors.find((x) => x.id === id).hitKey;
+    assert.equal(list.json.monitors.find((x) => x.id === id).method, 'POST');
+
+    const ok = await call(`/api/hit?id=${id}&k=${key}`, { useCookie: false });
+    assert.equal(ok.json.ok, true, ok.text);
+    assert.equal(ok.json.status, 200);
+
+    const up = await call(`/api/monitors/${id}`, { method: 'PUT', body: { ...base, method: 'GET' } });
+    assert.equal(up.status, 200, up.text);
+
+    const bad = await call(`/api/hit?id=${id}&k=${key}`, { useCookie: false });
+    assert.equal(bad.json.ok, false);
+    assert.equal(bad.json.status, 405, 'GET 打到只收 POST 的靶点应该是 405');
+  });
+
+  await t('超时 × 重试超过单次检查预算时拒绝保存', async () => {
+    const r = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: '太慢', url: `http://127.0.0.1:${TARGET_PORT}/slow`, cron: '*/5 * * * *', timeout: 60, retryCount: 5, retryInterval: 3, trigger: 'cf' },
+    });
+    assert.equal(r.status, 400, r.text);
+    assert.match(r.json.error, /上限/);
+  });
+
+  await t('期望状态码格式非法时拒绝', async () => {
+    const r = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: '坏状态码', url: `http://127.0.0.1:${TARGET_PORT}/ok`, cron: '*/5 * * * *', expectStatus: 'abc', trigger: 'cf' },
+    });
+    assert.equal(r.status, 400, r.text);
+    assert.match(r.json.error, /状态码/);
+  });
+
+  await t('手动测试也走状态机：state 变成 fail', async () => {
+    const mk = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: '手动测', url: `http://127.0.0.1:${TARGET_PORT}/fail`, cron: '0 0 1 1 *', trigger: 'cf', alert: false },
+    });
+    const id = mk.json.id;
+    const r = await call(`/api/monitors/${id}/test`, { method: 'POST' });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.state, 'fail');
+
+    const list = await call('/api/monitors');
+    assert.equal(list.json.monitors.find((x) => x.id === id).state, 'fail', '状态列应该跟着手动测试走');
+  });
+
+  await t('导出配置不含任何密钥', async () => {
+    const r = await call('/api/export');
+    assert.equal(r.status, 200, r.text);
+    assert.ok(Array.isArray(r.json.monitors) && r.json.monitors.length > 0);
+    assert.ok(r.json.monitors[0].name, '导出应包含监控名');
+    const s = JSON.stringify(r.json);
+    assert.ok(!/bot_token|tgBotToken|SESSION_SECRET|api_key|CRONJOB_API_KEY/i.test(s), '导出里不该出现密钥字段');
+  });
 
   await stopWorker();
   await startWorker({ SESSION_SECRET: 'short' }, ['--test-scheduled']);
