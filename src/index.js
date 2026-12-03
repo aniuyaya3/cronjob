@@ -64,6 +64,9 @@ const CHECK_BUDGET_SEC = 50;
 
 // 单个请求里最多对 cron-job.org 发多少个写操作：免费版单请求 50 个子请求上限
 const MAX_REMOTE_OPS = 30;
+// 导入配置：一次最多几条，以及一次最多建几个远端任务（PUT /jobs 限 5 次/分钟）
+const IMPORT_MAX_MONITORS = 50;
+const IMPORT_JOB_LIMIT = 5;
 const DEFAULT_TZ = 'Asia/Shanghai';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1772,6 +1775,92 @@ app.get('/api/export', requireAuth, async (c) => {
   return c.json({ version: 1, exportedAt: Date.now(), settings, monitors }, 200, {
     'Content-Disposition': 'attachment; filename="cron-job-export.json"',
   });
+});
+
+/**
+ * 导入配置：接受 GET /api/export 产出的 JSON，按「名称 + 地址」去重。
+ * 远端任务按文件里的 enabled 状态创建（暂停的就建成暂停的），不会偷偷跑起来。
+ * 单次最多给 cron-job.org 建 IMPORT_JOB_LIMIT 个任务（PUT /jobs 限 5 次/分钟），
+ * 超出的先落本地并标成「远端任务已消失」，页面上一键重建即可。
+ */
+app.post('/api/import', requireAuth, async (c) => {
+  const body = await c.req.json().catch(() => null);
+  const list = Array.isArray(body?.monitors) ? body.monitors : Array.isArray(body) ? body : null;
+  if (!list) return c.json({ error: '文件格式不对：缺少 monitors 数组' }, 400);
+  if (!list.length) return c.json({ error: '文件里没有监控项' }, 400);
+  if (list.length > IMPORT_MAX_MONITORS) {
+    return c.json({ error: `一次最多导入 ${IMPORT_MAX_MONITORS} 个监控` }, 400);
+  }
+
+  const origin = new URL(c.req.url).origin;
+  const { results } = await c.env.DB.prepare('SELECT name, url FROM monitors').all();
+  const seen = new Set((results || []).map((r) => `${r.name}\u0000${r.url}`));
+
+  let created = 0;
+  let skipped = 0;
+  let jobs = 0;
+  let needsJob = 0;
+  const failed = [];
+
+  for (const raw of list) {
+    const v = validateInput(raw);
+    if (v.error) {
+      failed.push({ name: String(raw?.name || '(未命名)'), error: v.error });
+      continue;
+    }
+
+    const key = `${v.name}\u0000${v.url}`;
+    if (seen.has(key)) {
+      skipped++;
+      continue;
+    }
+    seen.add(key);
+
+    const id = await insertMonitorRow(c.env, v);
+    created++;
+
+    if (v.trigger !== TRIGGER_CRONJOB) continue;
+
+    if (jobs >= IMPORT_JOB_LIMIT) {
+      await c.env.DB.prepare('UPDATE monitors SET job_missing = 1 WHERE id = ?').bind(id).run();
+      needsJob++;
+      continue;
+    }
+    try {
+      const jobId = await pushJobToCron(
+        c.env,
+        {
+          id,
+          name: v.name,
+          url: v.url,
+          enabled: v.enabled,
+          timeout: v.timeout,
+          retryCount: v.retryCount,
+          retryInterval: v.retryInterval,
+          schedule: JSON.parse(v.scheduleJson),
+        },
+        origin,
+      );
+      await c.env.DB.prepare('UPDATE monitors SET job_id = ?, job_missing = 0 WHERE id = ?').bind(jobId, id).run();
+      jobs++;
+    } catch (e) {
+      await c.env.DB.prepare('UPDATE monitors SET job_missing = 1 WHERE id = ?').bind(id).run();
+      needsJob++;
+      failed.push({ name: v.name, error: `同步到 cron-job.org 失败：${e.message}` });
+    }
+  }
+
+  // 设置项：只恢复非敏感项，Bot Token 永远不从文件里读
+  let settingsRestored = false;
+  const s = body?.settings;
+  if (s && typeof s === 'object') {
+    if (typeof s.showUrl === 'boolean') await cfgSet(c.env, 'status_show_url', s.showUrl ? '1' : '0');
+    if (typeof s.tgChatId === 'string' && s.tgChatId.trim()) await cfgSet(c.env, 'tg_chat_id', s.tgChatId.trim());
+    if (typeof s.tgPushEnabled === 'boolean') await cfgSet(c.env, 'tg_push_enabled', s.tgPushEnabled);
+    settingsRestored = true;
+  }
+
+  return c.json({ success: true, created, skipped, jobs, needsJob, settingsRestored, failed });
 });
 
 app.get('/api/health', (c) => c.json({ ok: true, at: hkString() }));

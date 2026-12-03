@@ -912,13 +912,65 @@ async function openSettings() {
         <div>CF 定时：Worker 每分钟 tick，按各监控的 cron 命中执行</div>
         <div>清理策略：每天 04:00 删除 90 天前的检查记录</div>
         <div>自动同步：每天 03:00 核对 cron-job.org 上的任务是否还存在</div>
-        <div style="margin-top:4px"><a class="btn sm ghost" href="/api/export" download="cron-job-export.json">导出配置 JSON</a>
-          <span class="hint" style="margin-left:6px">不含 Bot Token 和任何密钥</span></div>
+        <div style="margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <a class="btn sm ghost" href="/api/export" download="cron-job-export.json">导出配置 JSON</a>
+          <button class="btn sm ghost" data-act="import">导入配置 JSON</button>
+          <input type="file" id="importFile" accept=".json,application/json" hidden />
+          <span class="hint">不含 Bot Token 和任何密钥</span>
+        </div>
       </div>
     </div>
     <div class="modal-foot"><button class="btn primary" data-act="ok">完成</button></div>`);
 
   const $ = (id) => ov.querySelector(`#${id}`);
+
+  // 导入配置：选文件 → 确认 → POST /api/import（名称+地址去重，不覆盖现有项）
+  $('importFile').addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    let data;
+    try {
+      data = JSON.parse(await file.text());
+    } catch {
+      toast('不是合法的 JSON 文件', 'bad');
+      return;
+    }
+    const list = Array.isArray(data?.monitors) ? data.monitors : Array.isArray(data) ? data : null;
+    if (!list || !list.length) {
+      toast('文件里没有 monitors 数组', 'bad');
+      return;
+    }
+
+    const willRun = list.filter((m) => m?.enabled !== false).length;
+    const ok = await confirmBox(
+      '导入配置',
+      `将导入 ${list.length} 个监控，其中 ${willRun} 个会立即开始调度，其余保持暂停。` +
+        `名称和地址都相同的会被跳过；远端任务一次最多建 ${5} 个，剩下的在列表里点「重建」即可。`,
+      '导入',
+      false,
+    );
+    if (!ok) {
+      openSettings();
+      return;
+    }
+
+    try {
+      const r = await api('/api/import', { method: 'POST', body: data });
+      closeModal();
+      const bits = [`新建 ${r.created} 个`, `跳过 ${r.skipped} 个`];
+      if (r.jobs) bits.push(`建远端任务 ${r.jobs} 个`);
+      if (r.needsJob) bits.push(`${r.needsJob} 个待重建`);
+      toast(`导入完成：${bits.join('，')}`, r.failed?.length ? 'warn' : 'ok');
+      if (r.failed?.length) {
+        toast(`${r.failed.length} 个没导入：${r.failed[0].name} — ${r.failed[0].error}`, 'bad');
+      }
+      await loadAdmin();
+    } catch (err) {
+      toast(err.message, 'bad');
+      openSettings();
+    }
+  });
 
   $('showUrl').addEventListener('change', async () => {
     const box = $('showUrl');
@@ -937,6 +989,13 @@ async function openSettings() {
     if (!act) return;
 
     if (act === 'ok') return closeModal();
+
+    if (act === 'import') {
+      const input = $('importFile');
+      input.value = '';
+      input.click();
+      return;
+    }
 
     if (act === 'tgSave') {
       const btn = e.target.closest('[data-act=tgSave]');

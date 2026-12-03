@@ -1613,6 +1613,65 @@ async function main() {
     assert.equal(list.json.monitors.find((x) => x.id === id).state, 'fail', '状态列应该跟着手动测试走');
   });
 
+  await t('导入配置：新建、去重、坏条目单独报错', async () => {
+    const payload = {
+      version: 1,
+      monitors: [
+        {
+          name: '导入站',
+          url: `http://127.0.0.1:${TARGET_PORT}/imported`,
+          cron: '*/5 * * * *',
+          trigger: 'cf',
+          method: 'HEAD',
+          timeout: 10,
+          retryCount: 1,
+          retryInterval: 2,
+          expectStatus: '2xx',
+          keyword: '',
+          enabled: false,
+          alert: false,
+        },
+        {
+          name: '导入站-外部',
+          url: `http://127.0.0.1:${TARGET_PORT}/imported-ext`,
+          cron: '*/10 * * * *',
+          trigger: 'cronjob',
+          enabled: false,
+          alert: false,
+        },
+        { name: '导入站-坏', url: 'ftp://nope', cron: '*/5 * * * *', trigger: 'cf' },
+      ],
+    };
+
+    const r1 = await call('/api/import', { method: 'POST', body: payload });
+    assert.equal(r1.status, 200, r1.text);
+    assert.equal(r1.json.created, 2, r1.text);
+    assert.equal(r1.json.skipped, 0);
+    assert.equal(r1.json.jobs, 1, 'cronjob 触发的条目应该建一个远端任务');
+    assert.equal(r1.json.failed.length, 1, '坏条目单独报错，不影响其它');
+    assert.match(r1.json.failed[0].error, /http/);
+
+    // 再导一次：名称+地址相同，全部跳过
+    const r2 = await call('/api/import', { method: 'POST', body: payload });
+    assert.equal(r2.json.created, 0);
+    assert.equal(r2.json.skipped, 2);
+
+    const list = await call('/api/monitors');
+    const m = list.json.monitors.find((x) => x.name === '导入站');
+    assert.ok(m, '导入的监控应该在列表里');
+    assert.equal(m.method, 'HEAD', '方法要跟着文件走');
+    assert.equal(m.enabled, false, '文件里是暂停的，导入后不能自己跑起来');
+  });
+
+  await t('导入配置：格式不对直接 400', async () => {
+    const bad = await call('/api/import', { method: 'POST', body: { hello: 1 } });
+    assert.equal(bad.status, 400, bad.text);
+    assert.match(bad.json.error, /monitors/);
+
+    const empty = await call('/api/import', { method: 'POST', body: { monitors: [] } });
+    assert.equal(empty.status, 400);
+  });
+
   await t('导出配置不含任何密钥', async () => {
     const r = await call('/api/export');
     assert.equal(r.status, 200, r.text);

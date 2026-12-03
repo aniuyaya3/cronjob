@@ -275,6 +275,7 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 | `POST` | `/api/settings` | 保存设置：`showUrl` / `tgChatId` / `tgBotToken` / `tgPushEnabled` / `clearToken` |
 | `POST` | `/api/settings/test-telegram` | 发一条测试消息，验证 Bot Token 和 Chat ID |
 | `GET` | `/api/export` | 导出监控项和非敏感设置（不含 Bot Token / 任何密钥），用于备份或换实例 |
+| `POST` | `/api/import` | 导入 `/api/export` 产出的 JSON：按「名称+地址」去重，坏条目单独报错不中断；远端任务一次最多建 5 个，剩下的标成待重建 |
 | `POST` | `/api/cron/sync` | 双向核对：标记远端已删除的任务、列出孤儿和外部任务 |
 | `GET` | `/api/cron/info` | 运行信息（cron-job.org 配置、API 地址，需登录） |
 | `POST` | `/api/cron/import` | 纳管远端外部任务；`takeover:true` 才改成经 `/api/hit`，默认不动远端 |
@@ -283,6 +284,8 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 | `POST` | `/api/monitors/:id/rebuild` | 远端 job 被删后重建（保留本地历史） |
 | `POST` | `/api/cron/rebuild-all` | 轮换 `SESSION_SECRET` 后，把所有 `/api/hit` 任务的 `k` 换成新密钥 |
 | `GET` | `/api/health` | 存活探针 |
+
+备份与恢复：设置页的「导出配置 JSON」会把监控项和 `showUrl` / `tgChatId` / 推送开关写成一份文件（不含 Token 和密钥）；换实例或误删后用「导入配置 JSON」还原，同名同地址的会跳过，文件里是暂停的就还是暂停。
 
 `/api/hit` 永远返回 200 —— 抓取失败、id 不存在、`k` 验签不过都是 200 + `ok:false`，具体原因只写进 Worker 日志（不回给调用方，也不回 4xx）。cron-job.org 连续失败会自动停用 job，告警交给本站更可控。
 
