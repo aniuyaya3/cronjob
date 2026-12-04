@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | 部署 | `wrangler deploy`，无服务器 | 需要 VPS / Docker |
 | 成本 | Cloudflare 免费额度 | 服务器 + 域名 + 运维 |
-| 数据 | D1（SQLite），自动清理 90 天前记录 | 本地 SQLite |
+| 数据 | D1（SQLite），每个监控保留最近 50 条检查记录 | 本地 SQLite |
 | 告警 | Telegram 内置 | 通知渠道更丰富 |
 | 体量 | 单个 Worker + 静态页 | 功能全、插件多 |
 
@@ -65,7 +65,7 @@
 
 - HTTP / HTTPS 可用性检查，请求方法可选 `GET` / `HEAD` / `POST`（HEAD 只取响应头，适合省流量的健康检查）
 - 期望状态码：`2xx` / `200` / `200-299` / `2xx,3xx`
-- 内容关键字校验、超时设置（5–60 秒，默认 15）
+- 内容关键字校验（只读响应前 256KB，失败原因里会注明“已截断”）、超时设置（5–60 秒，默认 15）
 - **失败重试**：0–5 次、间隔 1–30 秒，避免一次网络抖动就记故障（最终耗时和尝试次数都会记录）；超时 × 尝试次数不能超过 50 秒，保存时就会拒绝
 - 每个监控独立 cron 表达式和时区（默认 `Asia/Shanghai`）
 
@@ -254,7 +254,7 @@ npx wrangler secret delete SESSION_SECRET_NEXT        # ③ 确认登录正常�
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/status` | 状态页数据（公开）；每项含 `heartbeat`（最近 40 次）、`rate` / `rateOk` / `rateTotal`（成功率与分子分母）、`rateMs`（这 40 次的平均耗时） |
+| `GET` | `/api/status` | 状态页数据（公开）；每项含 `heartbeat`（最近 40 次）、`rate` / `rateOk` / `rateTotal`（成功率与分子分母）、`rateMs`（这 40 次的平均耗时）。目标 URL 默认打码，需要公开时在设置页手动打开 |
 | `GET` | `/api/auth-config` | 登录页读取 Turnstile site key / 是否需要挑战 |
 | `GET` | `/api/session` | 当前登录状态 |
 | `POST` | `/api/login` | 登录，下发 `aas_session` cookie |

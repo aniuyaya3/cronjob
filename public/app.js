@@ -405,7 +405,7 @@ async function renderLogin() {
    控制台
    ============================================================ */
 
-let adminData = { monitors: [], settings: { showUrl: true } };
+let adminData = { monitors: [], settings: { showUrl: false } };
 
 async function renderAdmin() {
   let session;
@@ -910,7 +910,7 @@ async function openSettings() {
             : ''
         }
         <div>CF 定时：Worker 每分钟 tick，按各监控的 cron 命中执行</div>
-        <div>清理策略：每天 04:00 删除 90 天前的检查记录</div>
+        <div>清理策略：每天 04:00 清理，每个监控只保留最近 50 条检查记录</div>
         <div>自动同步：每天 03:00 核对 cron-job.org 上的任务是否还存在</div>
         <div style="margin-top:4px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <a class="btn sm ghost" href="/api/export" download="cron-job-export.json">导出配置 JSON</a>

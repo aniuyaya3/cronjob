@@ -260,7 +260,7 @@ t('旧类型有中文描述', () => {
 
 console.log('\n统计分桶');
 
-t('uptime 百分比保留两位', async () => {
+t('成功率百分比保留两位', async () => {
   // 纯算术校验，避免依赖 D1
   const pct = (ok, total) => Math.round((ok / total) * 100 * 100) / 100;
   assert.equal(pct(1, 1), 100);

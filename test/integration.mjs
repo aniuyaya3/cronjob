@@ -274,6 +274,23 @@ INSERT INTO urls (url, name, type, active) VALUES
   });
 }
 
+/** 直接对本地 D1 执行 SQL（必须先把 worker 停掉，避免两个连接抢同一个库） */
+async function runSql(sql) {
+  const file = path.join(STATE, 'adhoc.sql');
+  writeFileSync(file, sql);
+  await new Promise((resolve, reject) => {
+    const p = spawn(
+      path.join(ROOT, 'node_modules/.bin/wrangler'),
+      ['d1', 'execute', 'cron', '--local', '--persist-to', STATE, '--file', file],
+      { cwd: ROOT, env: { ...process.env, CI: 'true', NO_COLOR: '1' }, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let out = '';
+    p.stdout.on('data', (d) => (out += d));
+    p.stderr.on('data', (d) => (out += d));
+    p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`执行 SQL 失败：${out.slice(-800)}`))));
+  });
+}
+
 const listen = (server, port) =>
   new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -561,11 +578,9 @@ async function main() {
     const r = await call('/api/status', { useCookie: false });
     const up = r.json.monitors.find((m) => m.id === id1);
     const down = r.json.monitors.find((m) => m.id === id2);
-    assert.equal(up.uptime.h24, 100);
     assert.equal(up.rate, 100);
     assert.equal(up.rateTotal, 1);
     assert.equal(up.last.ok, true);
-    assert.equal(down.uptime.h24, 0);
     assert.equal(down.rate, 0);
     assert.equal(down.last.ok, false);
     assert.equal(r.json.summary.up, 1);
@@ -600,8 +615,6 @@ async function main() {
 
     const st = await call('/api/status', { useCookie: false });
     const m = st.json.monitors.find((x) => x.id === id);
-    assert.equal(m.total.h24, 3);
-    assert.equal(m.uptime.h24, 66.67);
     // 卡片上的成功率 = 心跳条这批检查的成功占比
     assert.equal(m.rate, 66.67);
     assert.equal(m.rateOk, 2);
@@ -622,10 +635,13 @@ async function main() {
 
     const st = await call('/api/status', { useCookie: false });
     const m = st.json.monitors.find((x) => x.id === id);
-    assert.equal(m.total.h24, 41);
     assert.equal(m.heartbeat.length, 40, '心跳条最多 40 个灯');
     assert.equal(m.rateTotal, 40, '成功率分母固定为最近 40 次');
     assert.equal(m.rate, 100);
+    // P1：三档窗口统计已整组删除，接口里不能再出现这三个字段
+    for (const k of ['uptime', 'avgMs', 'total']) {
+      assert.equal(m[k], undefined, `不该再返回 ${k}`);
+    }
   });
 
   await t('关键字监控：命中成功 / 未命中失败', async () => {
@@ -1679,6 +1695,159 @@ async function main() {
     assert.ok(r.json.monitors[0].name, '导出应包含监控名');
     const s = JSON.stringify(r.json);
     assert.ok(!/bot_token|tgBotToken|SESSION_SECRET|api_key|CRONJOB_API_KEY/i.test(s), '导出里不该出现密钥字段');
+  });
+
+  console.log('\n第二轮审计回归（N1–N4 / P1–P2）');
+
+  await t('N1 新建监控首检成功不推「已恢复」', async () => {
+    await fetch(`${TG_BASE}/__reset`);
+    const mk = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'N1-首检正常', url: `http://127.0.0.1:${TARGET_PORT}/ok`, cron: '0 0 1 1 *', trigger: 'cf', alert: true },
+    });
+    assert.equal(mk.status, 200, mk.text);
+    const r = await call(`/api/monitors/${mk.json.id}/test`, { method: 'POST' });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.result.ok, true, '检查本身应该成功');
+    await sleep(1200);
+    const msgs = await tgMessages();
+    assert.equal(msgs.length, 0, `首检成功不该推任何告警，实际收到：${JSON.stringify(msgs)}`);
+  });
+
+  await t('N1 新建监控首检失败仍推一条故障告警', async () => {
+    await fetch(`${TG_BASE}/__reset`);
+    const mk = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'N1-首检故障', url: `http://127.0.0.1:${TARGET_PORT}/fail`, cron: '0 0 1 1 *', trigger: 'cf', alert: true },
+    });
+    const r = await call(`/api/monitors/${mk.json.id}/test`, { method: 'POST' });
+    assert.equal(r.json.result.ok, false);
+    await waitFor(async () => (await tgMessages()).length >= 1, 15000);
+    const msgs = await tgMessages();
+    assert.equal(msgs.length, 1, `首检失败应推 1 条，实际 ${msgs.length} 条`);
+  });
+
+  await t('N2 HEAD + 关键字被拒绝，GET + 关键字照常', async () => {
+    const bad = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'N2-HEAD', url: `http://127.0.0.1:${TARGET_PORT}/kw`, cron: '*/5 * * * *', trigger: 'cf', method: 'HEAD', keyword: 'needle' },
+    });
+    assert.equal(bad.status, 400, bad.text);
+    assert.match(bad.json.error, /HEAD/);
+
+    const ok = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'N2-GET', url: `http://127.0.0.1:${TARGET_PORT}/kw`, cron: '*/5 * * * *', trigger: 'cf', method: 'GET', keyword: 'needle' },
+    });
+    assert.equal(ok.status, 200, ok.text);
+
+    // 编辑成 HEAD 也要拦住，不能只有新建校验
+    const id = ok.json.id;
+    const put = await call(`/api/monitors/${id}`, {
+      method: 'PUT',
+      body: { name: 'N2-GET', url: `http://127.0.0.1:${TARGET_PORT}/kw`, cron: '*/5 * * * *', trigger: 'cf', method: 'HEAD', keyword: 'needle' },
+    });
+    assert.equal(put.status, 400, put.text);
+    assert.match(put.json.error, /HEAD/);
+  });
+
+  await t('N3 settings 为空对象时不谎报已恢复', async () => {
+    const mk = (name, url) => ({
+      monitors: [{ name, url, cron: '*/5 * * * *', trigger: 'cf', enabled: false, alert: false }],
+    });
+
+    const withEmpty = await call('/api/import', {
+      method: 'POST',
+      body: { ...mk('N3-空设置', `http://127.0.0.1:${TARGET_PORT}/n3a`), settings: {} },
+    });
+    assert.equal(withEmpty.status, 200, withEmpty.text);
+    assert.equal(withEmpty.json.created, 1);
+    assert.equal(withEmpty.json.settingsRestored, false, 'settings 是空对象，什么都没恢复');
+
+    const noSettings = await call('/api/import', {
+      method: 'POST',
+      body: mk('N3-无设置', `http://127.0.0.1:${TARGET_PORT}/n3b`),
+    });
+    assert.equal(noSettings.json.settingsRestored, false);
+  });
+
+  await t('N3 带有效设置项时恢复并置 true', async () => {
+    const r = await call('/api/import', {
+      method: 'POST',
+      body: {
+        monitors: [{ name: 'N3-带设置', url: `http://127.0.0.1:${TARGET_PORT}/n3c`, cron: '*/5 * * * *', trigger: 'cf', enabled: false, alert: false }],
+        settings: { showUrl: true },
+      },
+    });
+    assert.equal(r.json.settingsRestored, true, r.text);
+
+    const st = await call('/api/status', { useCookie: false });
+    assert.equal(st.json.showUrl, true, '设置应真的写进去了');
+
+    // 复原，别影响后面的用例
+    await call('/api/settings', { method: 'POST', body: { showUrl: false } });
+  });
+
+  await t('P2 每个监控只保留最近 50 条检查记录', async () => {
+    const mk = await call('/api/monitors', {
+      method: 'POST',
+      body: { name: 'P2-清理', url: `http://127.0.0.1:${TARGET_PORT}/ok`, cron: '*/5 * * * *', trigger: 'cf', alert: false },
+    });
+    const id = mk.json.id;
+    const list = await call('/api/monitors');
+    const key = list.json.monitors.find((x) => x.id === id).hitKey;
+    for (let i = 0; i < 60; i++) await call(`/api/hit?id=${id}&k=${key}`, { useCookie: false });
+
+    const before = await call(`/api/monitors/${id}/checks?limit=200`);
+    assert.equal(before.json.checks.length, 60, '先塞满 60 条');
+
+    // 清理默认在 04:00，测试里用 CLEANUP_CRON 让它每个 tick 都跑
+    await stopWorker();
+    await startWorker({ CLEANUP_CRON: '* * * * *' }, ['--test-scheduled']);
+    // 重启后 SESSION_SECRET 回到默认值，旧 cookie 失效，重新登一次
+    let re = await call('/api/login', { method: 'POST', useCookie: false, body: { username: 'ops', password: 'test-pass-123' } });
+    if (re.status !== 200) {
+      re = await call('/api/login', { method: 'POST', useCookie: false, body: { username: 'admin', password: 'test-pass-123' } });
+    }
+    assert.equal(re.status, 200, `重启后重新登录失败：${re.text}`);
+    cookie = (re.headers.get('set-cookie') || '').split(';')[0];
+
+    await scheduledTick();
+    await waitFor(async () => (await call(`/api/monitors/${id}/checks?limit=200`)).json.checks.length <= 50, 25000);
+
+    const after = await call(`/api/monitors/${id}/checks?limit=200`);
+    assert.equal(after.json.checks.length, 50, '每个监控只保留最近 50 条');
+    assert.deepEqual(
+      after.json.checks.map((c) => c.ts),
+      before.json.checks.slice(0, 50).map((c) => c.ts),
+      '留下的必须是最新那 50 条',
+    );
+
+    const st = await call('/api/status', { useCookie: false });
+    assert.equal(st.json.monitors.find((m) => m.id === id).heartbeat.length, 40, '心跳条仍是 40 个灯');
+  });
+
+  await t('N4 窗口过期后 auth-config 与登录判定一致', async () => {
+    await stopWorker();
+    const old = Date.now() - 20 * 60 * 1000;
+    await runSql(
+      `DELETE FROM login_throttle WHERE key = 'global';\n` +
+        `INSERT INTO login_throttle (key, fails, first_ts, last_ts) VALUES ('global', 15, ${old}, ${old});\n`,
+    );
+    await startWorker({}, ['--test-scheduled']);
+
+    const cfg = await call('/api/auth-config', { useCookie: false });
+    assert.equal(cfg.status, 200, cfg.text);
+    assert.equal(cfg.json.challengeRequired, false, '20 分钟前的记录已过期，不该再要求人机验证');
+
+    // 用户名可能被 B7 改过，两个都试
+    let r = await call('/api/login', { method: 'POST', useCookie: false, body: { username: 'ops', password: 'test-pass-123' } });
+    if (r.status !== 200) {
+      r = await call('/api/login', { method: 'POST', useCookie: false, body: { username: 'admin', password: 'test-pass-123' } });
+    }
+    assert.equal(r.status, 200, `窗口过期后登录不该再要 token：${r.text}`);
+    cookie = (r.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookie.includes('aas_session='), cookie);
   });
 
   await stopWorker();

@@ -117,8 +117,20 @@ function clientIp(c) {
   );
 }
 
+/** 站点默认时区下的可读时间；不再硬编码 UTC+8 */
 function hkString(ts = Date.now()) {
-  return new Date(ts + 8 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: DEFAULT_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(ts));
+  const g = (type) => parts.find((p) => p.type === type)?.value || '00';
+  return `${g('year')}-${g('month')}-${g('day')} ${g('hour')}:${g('minute')}:${g('second')}`;
 }
 
 function b64urlEncode(bytes) {
@@ -399,6 +411,20 @@ async function clearThrottle(env, key) {
   await env.DB.prepare('DELETE FROM login_throttle WHERE key = ?').bind(key).run();
 }
 
+/**
+ * 全局失败计数的窗口判定：超过 10 分钟就整条清掉。
+ * 登录流程和 /api/auth-config 必须共用这一个函数——两处各写一遍就会漂移
+ * （曾经出现过：auth-config 说需要验证，实际登录已经不要求了）。
+ */
+async function globalThrottle(env, now = Date.now()) {
+  const row = await readThrottle(env, 'global');
+  if (row && now - (row.first_ts || 0) > GLOBAL_WINDOW_MS) {
+    await clearThrottle(env, 'global');
+    return { fails: 0, expired: true };
+  }
+  return { fails: row?.fails || 0, expired: false };
+}
+
 /** 校验 Turnstile token；未配置 secret 时返回 null 表示"不启用" */
 async function verifyTurnstile(env, token, ip) {
   const secret = env.TURNSTILE_SECRET;
@@ -455,12 +481,7 @@ app.post('/api/login', async (c) => {
 
   /* 第二层：全局层不做硬锁，只做挑战升级。
      计数是全局的，换 IP 也清不掉；但正常管理员最多多等几秒或过一次验证，不会被锁死。 */
-  const globalRow = await readThrottle(c.env, 'global');
-  let globalFails = globalRow?.fails || 0;
-  if (globalRow && now - (globalRow.first_ts || 0) > GLOBAL_WINDOW_MS) {
-    await clearThrottle(c.env, 'global');
-    globalFails = 0;
-  }
+  const { fails: globalFails } = await globalThrottle(c.env, now);
 
   if (globalFails >= GLOBAL_FAIL_SOFT_LIMIT) {
     if (c.env.TURNSTILE_SECRET && c.env.TURNSTILE_SITE_KEY) {
@@ -501,9 +522,9 @@ app.post('/api/login', async (c) => {
 
 /** 登录页用：是否需要人机验证、Turnstile site key（都是公开信息） */
 app.get('/api/auth-config', async (c) => {
-  const globalRow = await readThrottle(c.env, 'global');
+  const { fails } = await globalThrottle(c.env);
   const enabled = Boolean(c.env.TURNSTILE_SECRET && c.env.TURNSTILE_SITE_KEY);
-  const required = Boolean(globalRow && globalRow.fails >= GLOBAL_FAIL_SOFT_LIMIT && enabled);
+  const required = Boolean(fails >= GLOBAL_FAIL_SOFT_LIMIT && enabled);
   return c.json({
     turnstileSiteKey: enabled ? c.env.TURNSTILE_SITE_KEY : null,
     challengeRequired: required,
@@ -653,6 +674,12 @@ function validateInput(body) {
     return { error: '期望状态码格式不对：支持 2xx / 200 / 200-299，多个用逗号分隔' };
   }
 
+  const keyword = String(body?.keyword || '').trim() || null;
+  // HEAD 按 HTTP 定义没有响应体，关键字永远匹配不到 → 这种组合一存下去就是「注定失败」的监控
+  if (method === 'HEAD' && keyword) {
+    return { error: 'HEAD 请求没有响应体，不能配关键字：要么改成 GET，要么清空关键字' };
+  }
+
   return {
     name,
     url,
@@ -662,7 +689,7 @@ function validateInput(body) {
     scheduleJson: JSON.stringify(built.schedule),
     timeout,
     expectStatus,
-    keyword: String(body?.keyword || '').trim() || null,
+    keyword,
     retryCount,
     retryInterval,
     enabled: body?.enabled === false ? 0 : 1,
@@ -1380,7 +1407,7 @@ async function settingsPayload(env) {
   const tokenFromDb = Boolean(await cfgGet(env, 'tg_bot_token', ''));
   const token = tg.botToken || '';
   return {
-    showUrl: (await cfgGet(env, 'status_show_url', '1')) === '1',
+    showUrl: (await cfgGet(env, 'status_show_url', '0')) === '1',
     cronApi: hasCronApi(env),
     // 过渡期：NEXT 已设 = 新 key 已经生效、等着把主密钥换成它
     secretNextSet: Boolean(nextSecret(env)),
@@ -1520,6 +1547,15 @@ async function handleResult(env, row, result, source) {
     }
 
     const pending = row.alert ? (next === 'fail' ? 'fail' : 'recover') : null;
+
+    // 第一次检查就成功：没有「故障」可恢复，不该推「已恢复」。
+    // 只补写 state 列，不碰 alert_pending。
+    if (prev === 'unknown' && next === 'ok') {
+      await env.DB.prepare('UPDATE monitors SET state = ?1 WHERE id = ?2 AND last_ts = ?3')
+        .bind(next, row.id, ts)
+        .run();
+      return;
+    }
 
     // 只有「当前最新结果」的写入者才能改状态：并发检查时晚到的旧结果不会重复推送
     const upd = await env.DB.prepare(
@@ -1688,7 +1724,7 @@ function escapeHtml(s) {
  * ------------------------------------------------------------------ */
 
 app.get('/api/status', async (c) => {
-  const showUrl = (await cfgGet(c.env, 'status_show_url', '1')) === '1';
+  const showUrl = (await cfgGet(c.env, 'status_show_url', '0')) === '1';
   const { results } = await c.env.DB.prepare(
     // 外部托管的任务由 cron-job.org 直接检查目标站，本站没有数据，不上公开状态页
     `SELECT id, name, url, cron, enabled, last_ts, last_ok, last_status, last_duration, last_error
@@ -1716,9 +1752,6 @@ app.get('/api/status', async (c) => {
             error: r.last_error,
           }
         : null,
-      uptime: s.uptime || { h24: null, d7: null, d30: null },
-      avgMs: s.avgMs || { h24: null, d7: null, d30: null },
-      total: s.total || { h24: 0, d7: 0, d30: 0 },
       // 成功率：心跳条上这批检查（最近 40 次）里正常的占比
       rate: s.rate ?? null,
       rateOk: s.rateOk || 0,
@@ -1767,7 +1800,7 @@ app.get('/api/export', requireAuth, async (c) => {
   }));
 
   const settings = {
-    showUrl: (await cfgGet(c.env, 'status_show_url', '1')) === '1',
+    showUrl: (await cfgGet(c.env, 'status_show_url', '0')) === '1',
     tgChatId: (await cfgGet(c.env, 'tg_chat_id', '')) || '',
     tgPushEnabled: asBool(await cfgGet(c.env, 'tg_push_enabled', true), true),
   };
@@ -1854,10 +1887,18 @@ app.post('/api/import', requireAuth, async (c) => {
   let settingsRestored = false;
   const s = body?.settings;
   if (s && typeof s === 'object') {
-    if (typeof s.showUrl === 'boolean') await cfgSet(c.env, 'status_show_url', s.showUrl ? '1' : '0');
-    if (typeof s.tgChatId === 'string' && s.tgChatId.trim()) await cfgSet(c.env, 'tg_chat_id', s.tgChatId.trim());
-    if (typeof s.tgPushEnabled === 'boolean') await cfgSet(c.env, 'tg_push_enabled', s.tgPushEnabled);
-    settingsRestored = true;
+    if (typeof s.showUrl === 'boolean') {
+      await cfgSet(c.env, 'status_show_url', s.showUrl ? '1' : '0');
+      settingsRestored = true;
+    }
+    if (typeof s.tgChatId === 'string' && s.tgChatId.trim()) {
+      await cfgSet(c.env, 'tg_chat_id', s.tgChatId.trim());
+      settingsRestored = true;
+    }
+    if (typeof s.tgPushEnabled === 'boolean') {
+      await cfgSet(c.env, 'tg_push_enabled', s.tgPushEnabled);
+      settingsRestored = true;
+    }
   }
 
   return c.json({ success: true, created, skipped, jobs, needsJob, settingsRestored, failed });
@@ -1918,8 +1959,8 @@ export default {
       ctx.waitUntil(markMissingJobs(env).catch((e) => console.error('auto sync failed', e?.message)));
     }
 
-    // 每天 04:00：清理 90 天前的检查记录 + 过期的登录限流记录
-    if (cronMatches(CLEANUP_CRON, at, DEFAULT_TZ)) {
+    // 每天 04:00：每个监控只留最近 50 条检查记录 + 清过期的登录限流记录
+    if (cronMatches(env.CLEANUP_CRON || CLEANUP_CRON, at, DEFAULT_TZ)) {
       ctx.waitUntil(
         cleanupChecks(env.DB)
           .then((r) => console.log(`cleanup: 删掉 ${r.deleted} 条检查记录（${r.rounds} 轮）`))

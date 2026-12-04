@@ -52,6 +52,7 @@ export async function runCheck(monitor) {
   let status = 0;
   let error = null;
   let bodyText = null;
+  let truncated = false;
 
   try {
     const res = await fetch(monitor.url, {
@@ -81,6 +82,8 @@ export async function runCheck(monitor) {
           size += value.length;
         }
         reader.cancel().catch(() => {});
+        // 循环是因为撞上 256KB 上限退出的：后面的内容根本没读到，失败原因里要说清楚
+        truncated = size >= 256 * 1024;
         const merged = new Uint8Array(size);
         let off = 0;
         for (const c of chunks) {
@@ -102,7 +105,9 @@ export async function runCheck(monitor) {
   if (ok && monitor.keyword) {
     if (!bodyText || !bodyText.includes(monitor.keyword)) {
       ok = false;
-      error = `响应里没找到关键字「${monitor.keyword}」`;
+      error = truncated
+        ? `响应里没找到关键字「${monitor.keyword}」（只读了前 256KB，后面的内容没检查）`
+        : `响应里没找到关键字「${monitor.keyword}」`;
     }
   }
   if (!ok && !error) error = `状态码 ${status} 不符合期望 ${monitor.expect_status || '2xx'}`;
